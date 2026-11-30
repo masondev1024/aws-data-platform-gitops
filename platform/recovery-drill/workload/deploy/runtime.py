@@ -56,11 +56,18 @@ def bind_environment(scratch):
                       AWS_EC2_METADATA_DISABLED="false", KUBECONFIG=str(private_file(HOST / "kubeconfig")))
 
 
+def tls_client_context(ca_pem):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cadata=ca_pem.decode("ascii"))
+    return context
+
+
 def tls_api(host, ca, leaf, subnets):
     # Both AWS resource identity and the certificate served by the actual listener must agree.
     answers = {ipaddress.ip_address(v[4][0]) for v in socket.getaddrinfo(host, 443, socket.AF_INET)}
     require(answers and all(any(a in subnet for subnet in subnets) for a in answers), "ALB DNS outside owned subnets")
-    ctx = ssl.create_default_context(cafile=str(ca))
+    ctx = tls_client_context(Path(ca).read_bytes())
     expected = ssl.PEM_cert_to_DER_cert(leaf)
     for address in answers:
         with socket.create_connection((str(address), 443), timeout=5) as sock, ctx.wrap_socket(sock, server_hostname=host) as tls:
@@ -123,7 +130,7 @@ def operate(action, cloud, cluster, private, contract):
         write_matching(ca, chain.encode())
         if not db_ca.exists():
             bundle = fetch(RDS_CA_URL)
-            ssl.create_default_context(cadata=bundle.decode("ascii"))
+            tls_client_context(bundle)
             write_matching(db_ca, bundle)
     actual = cluster.owned(cluster.obj("ingress", INGRESS))
     require(all(actual["metadata"]["annotations"].get(k) == v for k,v in desired["metadata"]["annotations"].items())

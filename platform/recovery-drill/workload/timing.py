@@ -138,7 +138,7 @@ def gate(path, uid):
     require(path and uid, "supply both current AnalysisRun and its independently captured UID")
     doc = load(path)
     meta = doc["metadata"]
-    require(doc["kind"] == "AnalysisRun" and doc["apiVersion"].startswith("argoproj.io/")
+    require(doc["kind"] == "AnalysisRun" and doc["apiVersion"] == "argoproj.io/v1alpha1"
             and re.fullmatch(r"[0-9a-f-]{36}", uid) and meta["uid"] == uid, "unbound canary gate")
     return {"status": doc["status"]["phase"], "uid": uid, "namespace": meta["namespace"], "name": meta["name"]}
 

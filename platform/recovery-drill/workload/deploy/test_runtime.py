@@ -115,11 +115,14 @@ class RuntimeTests(unittest.TestCase):
         cert, key, ca = issue_certificate(self.folder, host)
         self.assertIn(b"PRIVATE KEY", key)
         self.assertNotEqual(cert, ca)
-        ctx = ssl.create_default_context(cadata=ca.decode())
+        ctx = runtime.tls_client_context(ca)
+        self.assertGreaterEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(ctx.check_hostname)
         import socket
         import threading
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.minimum_version = ssl.TLSVersion.TLSv1_2
         server.load_cert_chain(self.folder/"leaf.pem", self.folder/"leaf.key")
         def handshake(name):
             left, right = socket.socketpair()
@@ -154,7 +157,7 @@ class RuntimeTests(unittest.TestCase):
         k.healthy.return_value = {"metadata":{"uid":"uid"}, "status":{"stableRS":"rs"}}
         self.cloud.stable_path = Mock(return_value=True)
         with patch.object(runtime, "HOST", self.folder), patch("runtime.fetch", return_value=b"ca"), \
-             patch("runtime.ssl.create_default_context"), patch("runtime.db_check", side_effect=ValueError("writer TLS failed")):
+             patch("runtime.tls_client_context"), patch("runtime.db_check", side_effect=ValueError("writer TLS failed")):
             with self.assertRaisesRegex(ValueError, "writer TLS"):
                 runtime.operate("deploy", self.cloud, k, self.folder, C)
             self.assertFalse((self.folder/"runtime.json").exists())
