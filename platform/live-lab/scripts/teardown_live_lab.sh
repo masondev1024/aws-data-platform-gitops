@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 
-repo_root="$(git rev-parse --show-toplevel)"
+repo_root="$(cd "$(dirname "$0")/../../.." && pwd -P)"
 cd "$repo_root"
 : "${AWS_PROFILE:?AWS_PROFILE is required}"
 : "${AWS_REGION:?AWS_REGION must be ap-northeast-2}"
@@ -51,12 +51,54 @@ identity="$(aws --profile "$AWS_PROFILE" --region "$AWS_REGION" sts get-caller-i
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/live-lab-teardown.XXXXXX")"
 trap on_error EXIT
 
+python3 - "$tfvars_path" "$SESSION_ID" "$APPROVAL_ID" "$EXPECTED_ACCOUNT_ID" "$AWS_REGION" <<'PYINPUT'
+import json, os, sys
+with open(sys.argv[1]) as f:
+    c = json.load(f)
+if bool(c.get("foundation_stack_id")) != bool(os.getenv("RECOVERY_DRILL_CONTRACT")):
+    sys.exit("BLOCKED: teardown profile differs from protected inputs")
+if c.get("foundation_stack_id"):
+    contract = json.load(open(os.environ["RECOVERY_DRILL_CONTRACT"]))
+    if [contract.get(k) for k in ("stack_id","session","approval","account")] != [c["foundation_stack_id"], *sys.argv[2:5]]:
+        sys.exit("BLOCKED: recovery contract differs from session identity")
+if ([c.get(k) for k in ("session_id", "approval_id", "aws_account_id", "aws_region")] != sys.argv[2:] or
+        not all(c.get(k) for k in ("lab_vpc_id", "worker_route_table_id", "nat_gateway_id", "eks_secrets_key_arn"))):
+    sys.exit("BLOCKED: mismatched or legacy inputs. Recover legacy sessions with their original configuration.")
+PYINPUT
+managed_state=""
+tfstate="$repo_root/$TERRAFORM_DIR/terraform.tfstate"
+if [[ -n "${RECOVERY_DRILL_CONTRACT:-}" ]]; then
+  state_kind="$(python3 platform/recovery-drill/application/appctl.py state --contract "$RECOVERY_DRILL_CONTRACT")"
+  case "$state_kind" in
+    managed) managed_state=remote ;;
+    empty) managed_state="" ;;
+    *) echo "BLOCKED: remote state ownership unverified." >&2; exit 2 ;;
+  esac
+elif [[ -s "$tfstate" ]]; then
+  managed_state="$(terraform -chdir="$TERRAFORM_DIR" state list)"
+  if [[ -n "$managed_state" ]]; then
+    [[ "$(terraform -chdir="$TERRAFORM_DIR" workspace show)" == default ]] || { echo "BLOCKED: unexpected Terraform workspace." >&2; exit 2; }
+    terraform -chdir="$TERRAFORM_DIR" show -json > "$tmp_dir/state.json"
+    python3 platform/live-lab/scripts/live_lab_lifecycle.py validate-state "$tmp_dir/state.json" --session "$SESSION_ID" --approval "$APPROVAL_ID" --tfvars "$tfvars_path"
+  fi
+elif [[ -e "$repo_root/$TERRAFORM_DIR/terraform.tfstate.backup" ]]; then
+  echo "BLOCKED: only a Terraform state backup remains; inspect/recover it before deletion." >&2
+  exit 2
+fi
+
 if aws --profile "$AWS_PROFILE" --region "$AWS_REGION" eks describe-cluster --name "$CLUSTER_NAME" --output json > "$tmp_dir/cluster.json" 2> "$tmp_dir/cluster.err"; then
   read -r cluster_arn cluster_endpoint cluster_status project_tag session_tag approval_tag < <(python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["cluster"]; t=c.get("tags", {}); print(c.get("arn", ""), c.get("endpoint", ""), c.get("status", ""), t.get("Project", ""), t.get("Session", ""), t.get("Approval", ""))' "$tmp_dir/cluster.json")
   [[ "$cluster_arn" == "arn:aws:eks:${AWS_REGION}:${EXPECTED_ACCOUNT_ID}:cluster/${CLUSTER_NAME}" && "$project_tag" == "$PROJECT" && "$session_tag" == "$SESSION_ID" && "$approval_tag" == "$APPROVAL_ID" ]] || { echo "BLOCKED: EKS ownership identity mismatch." >&2; exit 2; }
   [[ "$cluster_status" == ACTIVE ]] || { echo "BLOCKED: EKS must be ACTIVE before controller-dependent cleanup; observed $cluster_status." >&2; exit 2; }
-  context_endpoint="$(kubectl --context "$KUBE_CONTEXT" config view --minify -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["clusters"][0]["cluster"]["server"])')"
-  [[ "$context_endpoint" == "$cluster_endpoint" ]] || { echo "BLOCKED: Kubernetes context endpoint is not the exact session cluster." >&2; exit 2; }
+  # The timer can fire after EKS becomes active but before initial kubeconfig
+  # setup. Recover a missing alias locally from the verified session cluster.
+  contexts="$(kubectl config get-contexts -o name)"
+  if ! grep -Fxq -- "$KUBE_CONTEXT" <<< "$contexts"; then
+    export KUBECONFIG="$tmp_dir/recovery-kubeconfig"
+    aws --profile "$AWS_PROFILE" --region "$AWS_REGION" eks update-kubeconfig \
+      --name "$CLUSTER_NAME" --alias "$KUBE_CONTEXT" --kubeconfig "$KUBECONFIG" >/dev/null
+  fi
+  python3 platform/live-lab/scripts/check_private_kube.py "$KUBE_CONTEXT" < "$tmp_dir/cluster.json"
   # Stop GitOps reconciliation before deleting its destination namespace.
   # Older direct-deployment sessions may not have the Application CRD at all.
   application_crd="$(kubectl --context "$KUBE_CONTEXT" get crd applications.argoproj.io --ignore-not-found -o name)"
@@ -83,6 +125,21 @@ PY
       kubectl --context "$KUBE_CONTEXT" -n argocd delete application data-pipeline-validation --wait=true --timeout=120s
     fi
   fi
+  if [[ -n "${RECOVERY_DRILL_CONTRACT:-}" ]]; then
+    check_namespace() {
+      kubectl --context "$KUBE_CONTEXT" get namespace "$1" --ignore-not-found -o json > "$tmp_dir/namespace.json"
+      if [[ -s "$tmp_dir/namespace.json" ]]; then
+        python3 - "$tmp_dir/namespace.json" "$1" "$SESSION_ID" "$APPROVAL_ID" <<'PYOWNER'
+import json, sys
+meta = json.load(open(sys.argv[1]))["metadata"]
+if (meta["name"], meta["labels"].get("live-lab-session"), meta["labels"].get("live-lab-approval")) != tuple(sys.argv[2:]):
+    sys.exit("BLOCKED: refusing to delete a namespace without matching ownership")
+PYOWNER
+      fi
+    }
+    check_namespace platform-validation
+    check_namespace argo-rollouts
+  fi
   kubectl --context "$KUBE_CONTEXT" delete namespace platform-validation --ignore-not-found --wait=true --timeout=300s
   lb_deadline=$(( $(date +%s) + 600 ))
   while (( $(date +%s) < lb_deadline )); do
@@ -95,40 +152,56 @@ PY
     sleep 10
   done
   (( lb_count == 0 )) || { echo "BLOCKED: session ALB remains; preserving EKS for controller cleanup." >&2; exit 2; }
-  for release in live-lab-observability aws-load-balancer-controller; do
+  releases=(live-lab-observability aws-load-balancer-controller)
+  namespaces=(monitoring argo-rollouts)
+  if [[ -n "${RECOVERY_DRILL_CONTRACT:-}" ]]; then
+    python3 platform/recovery-drill/application/appctl.py alb-absent --contract "$RECOVERY_DRILL_CONTRACT"
+    releases=(aws-load-balancer-controller)
+    namespaces=(argo-rollouts)
+  fi
+  for release in "${releases[@]}"; do
     release_namespace=monitoring
     [[ "$release" == aws-load-balancer-controller ]] && release_namespace=kube-system
     if [[ "$(helm --kube-context "$KUBE_CONTEXT" -n "$release_namespace" list --short --filter "^${release}$")" == "$release" ]]; then
+      if [[ -n "${RECOVERY_DRILL_CONTRACT:-}" ]]; then
+        helm --kube-context "$KUBE_CONTEXT" -n "$release_namespace" get values "$release" -o json > "$tmp_dir/controller.json"
+        python3 - "$tmp_dir/controller.json" "$tfvars_path" <<'PYHELM'
+import json, sys
+values, cfg = (json.load(open(p)) for p in sys.argv[1:])
+name = "kyobo-" + cfg["session_id"]
+role = f"arn:aws:iam::{cfg['aws_account_id']}:role/{name}-aws-load-balancer-controller"
+if (values.get("clusterName"),values.get("vpcId"),values.get("serviceAccount",{}).get("annotations",{}).get("eks.amazonaws.com/role-arn")) != (name,cfg["lab_vpc_id"],role):
+    sys.exit("BLOCKED: Helm controller ownership mismatch")
+PYHELM
+      fi
       helm --kube-context "$KUBE_CONTEXT" -n "$release_namespace" uninstall "$release" --wait --timeout 300s
     fi
   done
-  kubectl --context "$KUBE_CONTEXT" delete namespace monitoring argo-rollouts --ignore-not-found --wait=true --timeout=300s
+  kubectl --context "$KUBE_CONTEXT" delete namespace "${namespaces[@]}" --ignore-not-found --wait=true --timeout=300s
 elif ! grep -q ResourceNotFoundException "$tmp_dir/cluster.err"; then
   cat "$tmp_dir/cluster.err" >&2
   echo "BLOCKED: unable to prove the session EKS cluster absent." >&2
   exit 2
 fi
 
-tfstate="$repo_root/$TERRAFORM_DIR/terraform.tfstate"
-if [[ -s "$tfstate" ]]; then
-  managed_state="$(terraform -chdir="$TERRAFORM_DIR" state list)"
-  if [[ -n "$managed_state" ]]; then
-    [[ "$(terraform -chdir="$TERRAFORM_DIR" workspace show)" == default ]] || { echo "BLOCKED: unexpected Terraform workspace." >&2; exit 2; }
-    terraform -chdir="$TERRAFORM_DIR" show -json > "$tmp_dir/state.json"
-    python3 platform/live-lab/scripts/live_lab_lifecycle.py validate-state "$tmp_dir/state.json" --session "$SESSION_ID" --approval "$APPROVAL_ID"
+if [[ -n "${RECOVERY_DRILL_CONTRACT:-}" && -n "$managed_state" ]]; then
+    python3 platform/recovery-drill/application/appctl.py destroy --contract "$RECOVERY_DRILL_CONTRACT"
+elif [[ -n "$managed_state" ]]; then
     terraform -chdir="$TERRAFORM_DIR" plan -destroy -input=false -var-file="$tfvars_path" \
       -var='apply_approval_phrase=APPROVED_FOR_EPHEMERAL_APPLY' -out="$TEARDOWN_PLAN"
     chmod 600 "$TEARDOWN_PLAN"
+    terraform -chdir="$TERRAFORM_DIR" show -json "$TEARDOWN_PLAN" > "$tmp_dir/destroy.json"
+    python3 platform/live-lab/scripts/live_lab_lifecycle.py validate-state "$tmp_dir/destroy.json" --destroy-plan \
+      --session "$SESSION_ID" --approval "$APPROVAL_ID" --tfvars "$tfvars_path"
     terraform -chdir="$TERRAFORM_DIR" apply -input=false -auto-approve "$TEARDOWN_PLAN"
     [[ -z "$(terraform -chdir="$TERRAFORM_DIR" state list)" ]] || { echo "BLOCKED: Terraform state still contains resources." >&2; exit 2; }
-  else
-    echo "Terraform state is already empty; skip destroy plan."
-  fi
-elif [[ -e "$repo_root/$TERRAFORM_DIR/terraform.tfstate.backup" ]]; then
-  echo "BLOCKED: only a Terraform state backup remains; inspect/recover it before deletion." >&2
-  exit 2
+else
+  echo "Terraform state is already empty; skip destroy plan."
 fi
 
+if [[ -n "${RECOVERY_DRILL_CONTRACT:-}" ]]; then
+  python3 platform/recovery-drill/application/appctl.py cleanup-secrets --contract "$RECOVERY_DRILL_CONTRACT"
+else
 secret_name="${DB_MASTER_PASSWORD_SECRET_ID:-kyobo-live-lab/${SESSION_ID}/mysql-master-password}"
 if aws --profile "$AWS_PROFILE" --region "$AWS_REGION" secretsmanager describe-secret --secret-id "$secret_name" > "$tmp_dir/secret.json" 2> "$tmp_dir/secret.err"; then
   python3 platform/live-lab/scripts/live_lab_lifecycle.py validate-tags "$tmp_dir/secret.json" --project "$PROJECT" --session "$SESSION_ID" --approval "$APPROVAL_ID"
@@ -148,6 +221,7 @@ while IFS= read -r cert_arn; do
   [[ "$cert_arn" == "arn:aws:acm:${AWS_REGION}:${EXPECTED_ACCOUNT_ID}:certificate/"* ]] || { echo "BLOCKED: tagged certificate ARN is outside the approved account/region." >&2; exit 2; }
   aws --profile "$AWS_PROFILE" --region "$AWS_REGION" acm delete-certificate --certificate-arn "$cert_arn"
 done < "$tmp_dir/certificate-arns.txt"
+fi
 
 aws --profile "$AWS_PROFILE" --region "$AWS_REGION" resourcegroupstaggingapi get-resources \
   --tag-filters "Key=Project,Values=$PROJECT" "Key=Session,Values=$SESSION_ID" "Key=Approval,Values=$APPROVAL_ID" \

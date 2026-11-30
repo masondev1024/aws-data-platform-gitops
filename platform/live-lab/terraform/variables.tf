@@ -19,7 +19,7 @@ variable "aws_account_id" {
 }
 
 variable "operator_cidr" {
-  description = "Single operator or approved CI IPv4 /32 allowed to reach the public EKS API during bootstrap."
+  description = "Public IPv4 /32 used by the operator to reach the internet-facing ALB."
   type        = string
 
   validation {
@@ -58,28 +58,6 @@ variable "session_id" {
   }
 }
 
-variable "cost_budget_usd" {
-  description = "Approved USD planning ceiling for the whole live lab session. This is a human guardrail recorded in tags, not an AWS hard spending cap."
-  type        = number
-  default     = 5.50
-
-  validation {
-    condition     = var.cost_budget_usd > 0 && var.cost_budget_usd <= 5.50
-    error_message = "This approved session profile is limited to USD 5.50 including reserve."
-  }
-}
-
-variable "max_session_hours" {
-  description = "Whole-session planning lifetime including creation and cleanup. Start cleanup by two hours; this tag is not an automated AWS stop condition."
-  type        = number
-  default     = 3
-
-  validation {
-    condition     = var.max_session_hours >= 1 && var.max_session_hours <= 3
-    error_message = "max_session_hours must be between 1 and 3, including cleanup."
-  }
-}
-
 variable "recovery_contact" {
   description = "Non-sensitive identifier for the local operator responsible for session recovery; do not put personal contact details in resource tags."
   type        = string
@@ -100,23 +78,50 @@ variable "apply_approval_phrase" {
   }
 }
 
-variable "vpc_cidr" {
-  description = "CIDR for the isolated lab VPC."
+variable "lab_vpc_id" {
+  description = "Existing dedicated Seoul VPC approved by its owner."
   type        = string
-  default     = "10.72.0.0/20"
+}
 
+variable "worker_route_table_id" {
+  description = "Existing private route table with approved NAT egress and a private return path to the operator."
+  type        = string
+}
+
+variable "nat_gateway_id" {
+  description = "Existing public NAT gateway in the same VPC used by the worker route table."
+  type        = string
+}
+
+variable "private_operator_cidr" {
+  description = "RFC1918 /32 actually seen by the private API from the operator and watchdog host."
+  type        = string
   validation {
-    condition     = can(cidrhost(var.vpc_cidr, 0))
-    error_message = "vpc_cidr must be a valid CIDR block."
+    condition     = can(cidrnetmask(var.private_operator_cidr)) && can(regex("^(10[.]|172[.](1[6-9]|2[0-9]|3[01])[.]|192[.]168[.]).*/32$", var.private_operator_cidr))
+    error_message = "The API source must be one private RFC1918 IPv4 /32."
+  }
+}
+
+variable "management_probe_ip" {
+  description = "Existing owner-approved private TCP/443 listener on an ENI using the worker route table, tested from the operator host."
+  type        = string
+}
+
+variable "eks_secrets_key_arn" {
+  description = "Existing customer-managed symmetric EKS encryption key ARN in the approved account and region."
+  type        = string
+  validation {
+    condition     = can(regex("^arn:aws:kms:${var.aws_region}:${var.aws_account_id}:key/([0-9a-f-]{36}|mrk-[0-9a-f]{32})$", var.eks_secrets_key_arn))
+    error_message = "Supply a key ARN for the approved AWS account and region."
   }
 }
 
 variable "availability_zones" {
-  description = "Two availability zones in aws_region for the isolated public worker subnets and private DB subnets."
+  description = "Two availability zones in aws_region for the public ALB, private worker/API and isolated DB subnets."
   type        = list(string)
 
   validation {
-    condition     = length(var.availability_zones) == 2 && alltrue([for az in var.availability_zones : startswith(az, var.aws_region)])
+    condition     = length(var.availability_zones) == 2 && length(distinct(var.availability_zones)) == 2 && alltrue([for az in var.availability_zones : startswith(az, var.aws_region)])
     error_message = "availability_zones must contain exactly two AZs from aws_region."
   }
 }
@@ -233,5 +238,14 @@ variable "waf_drill_header_value" {
   validation {
     condition     = can(regex("^[A-Za-z0-9._:-]{8,64}$", var.waf_drill_header_value))
     error_message = "waf_drill_header_value must be a bounded token, not an external attack payload."
+  }
+}
+
+variable "session_started_epoch" {
+  description = "UTC Unix timestamp recorded once at preparation and reused for the absolute cleanup deadline."
+  type        = number
+  validation {
+    condition     = var.session_started_epoch > 0 && floor(var.session_started_epoch) == var.session_started_epoch
+    error_message = "Use the integer timestamp from the protected session preparation inputs."
   }
 }

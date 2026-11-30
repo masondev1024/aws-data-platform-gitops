@@ -1,0 +1,5 @@
+__pycache__/
+.omx/
+*.jar
+*.zip
+*.jsonl

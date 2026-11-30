@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def load(path: str) -> dict:
@@ -27,19 +28,70 @@ def walk_modules(module: dict):
         yield from walk_modules(child)
 
 
-def validate_state(path: str, session: str, approval: str) -> int:
+def validate_state(path: str, session: str, approval: str, tfvars=None, *, destroy_plan=False, runner_sg=None) -> int:
     document = load(path)
+    cfg = load(tfvars) if tfvars else {}
+    if cfg and (cfg.get("session_id") != session or cfg.get("approval_id") != approval or
+                not all(cfg.get(k) for k in ("lab_vpc_id", "worker_route_table_id", "nat_gateway_id", "eks_secrets_key_arn"))):
+        raise ValueError("legacy or mismatched tfvars; use original checkout/state for legacy teardown")
+    plan = document if destroy_plan else None
+    if destroy_plan:
+        document = plan["prior_state"]
     resources = list(walk_modules(document.get("values", {}).get("root_module", {})))
     managed = [resource for resource in resources if resource.get("mode") == "managed" and
                (resource.get("type", "").startswith("aws_") or resource.get("type") == "terraform_data")]
     if not managed:
         raise ValueError("Terraform state contains no managed AWS resources")
     untagged_allowed = {"aws_iam_role_policy_attachment", "aws_vpc_security_group_ingress_rule", "aws_route_table_association", "terraform_data"}
+    # A protected resource in *managed* state signals an old or foreign checkout.
+    # Its tags, including valid-looking session tags, cannot authorize destruction.
+    from private_network import SESSION_AWS_TYPES
+    allowed = SESSION_AWS_TYPES | {"terraform_data"}
+    by_address = {r["address"]: r.get("values") or {} for r in managed}
+    protected_ids = {cfg[k] for k in ("lab_vpc_id", "worker_route_table_id", "nat_gateway_id",
+                                       "eks_secrets_key_arn") if k in cfg}
+    for resource in managed:
+        value = resource.get("values") or {}
+        if resource["type"] not in allowed or value.get("id") in protected_ids or value.get("arn") in protected_ids:
+            raise ValueError("managed foundation or legacy state; use its original checkout for recovery")
+    if plan is not None:
+        for change in plan.get("resource_changes", []):
+            if change.get("mode") != "managed":
+                continue
+            address = change["address"]
+            before = change["change"].get("before") or {}
+            if (address not in by_address or change["type"] not in allowed or
+                    change["change"]["actions"] not in (["delete"], ["no-op"]) or
+                    not before.get("id") or before["id"] != by_address[address].get("id")):
+                raise ValueError(f"destroy plan includes an unverified action or object: {address}")
     prefix = f"kyobo-{session}"
     for resource in managed:
         kind = resource.get("type", "")
         address = resource.get("address", "")
         values = resource.get("values", {})
+        if kind == "aws_route_table_association":
+            group = next((g for g in ("public", "private_db", "workers") if address in
+                          {f"aws_route_table_association.{g}[0]", f"aws_route_table_association.{g}[1]"}), None)
+            if group is None:
+                raise ValueError(f"unexpected route-table association: {address}")
+            subnet = by_address.get(address.replace("aws_route_table_association.", "aws_subnet."), {})
+            rt = (cfg.get("worker_route_table_id") if group == "workers" else
+                  by_address.get(f"aws_route_table.{group}", {}).get("id"))
+            if not rt or not subnet.get("id") or (values.get("route_table_id"), values.get("subnet_id")) != (rt, subnet["id"]):
+                raise ValueError(f"association outside approved subnets/route table: {address}")
+        if kind == "aws_vpc_security_group_ingress_rule":
+            db_sg = by_address.get("aws_security_group.db", {}).get("id")
+            cluster_vpc = by_address.get("aws_eks_cluster.lab", {}).get("vpc_config") or [{}]
+            node_sg = cluster_vpc[0].get("cluster_security_group_id")
+            runner_rule = runner_sg and address == "aws_vpc_security_group_ingress_rule.db_mysql_from_runner"
+            if runner_rule:
+                node_sg = runner_sg
+                if ((values.get("from_port"), values.get("to_port"), values.get("ip_protocol")) != (3306, 3306, "tcp")
+                        or any(values.get(k) for k in ("cidr_ipv4", "cidr_ipv6", "prefix_list_id"))):
+                    raise ValueError("unexpected runner MySQL protocol or source")
+            if ((not runner_rule and address != "aws_vpc_security_group_ingress_rule.db_mysql_from_eks_nodes") or not db_sg or not node_sg or
+                    (values.get("security_group_id"), values.get("referenced_security_group_id")) != (db_sg, node_sg)):
+                raise ValueError(f"unexpected security-group rule: {address}")
         tags = {**(values.get("tags_all") or {}), **(values.get("tags") or {})}
         if tags:
             expected = {"Project": "kyobo-platform-live-lab", "Session": session, "Approval": approval}
@@ -55,12 +107,6 @@ def validate_state(path: str, session: str, approval: str) -> int:
         elif kind == "aws_iam_role_policy_attachment":
             if not str(values.get("role", "")).startswith(prefix):
                 raise ValueError(f"IAM attachment outside this session: {address}")
-        elif kind == "aws_vpc_security_group_ingress_rule":
-            if "db_mysql_from_eks_nodes" not in address:
-                raise ValueError(f"unexpected untagged security-group rule: {address}")
-        elif kind == "aws_route_table_association":
-            if "route_table_association" not in address:
-                raise ValueError(f"unexpected untagged route association: {address}")
     return len(managed)
 
 
@@ -382,6 +428,20 @@ def reconcile_inventory(
             except (OSError, RuntimeError, TypeError):
                 unresolved_resources.append({"arn": arn, "verification": "service_verification_failed"})
                 continue
+        elif service == "rds" and resource in {
+            "db:kyobo-" + expected["Session"] + "-mysql-" + role for role in ("primary", "reader")
+        }:
+            result = aws_runner(["aws", "--profile", profile, "--region", region, "rds", "describe-db-instances",
+                                 "--db-instance-identifier", arn, "--output", "json"], capture_output=True,
+                                text=True, check=False)
+            if result.returncode and "(DBInstanceNotFound)" in result.stderr:
+                is_live, verification = False, "rds_describe_db_instance_not_found"
+            elif result.returncode == 0 and [db.get("DBInstanceArn") for db in
+                    json.loads(result.stdout)["DBInstances"]] == [arn]:
+                is_live, verification = True, "rds_describe_db_instance_found"
+            else:
+                unresolved_resources.append({"arn": arn, "verification": "rds_response_ambiguous"})
+                continue
         else:
             # A tag-index omission is not proof of deletion. Unknown ARN types stay
             # fail-closed until a service-specific Describe/Get verifier is added.
@@ -401,7 +461,8 @@ def reconcile_inventory(
     return summary()
 
 
-def write_status(path: str, status: str, detail: str, session: str, region: str) -> None:
+def write_status(path: str, status: str, detail: str, session: str, region: str,
+                 cleanup_deadline_epoch: int | None = None, watchdog_pid: int | None = None) -> None:
     destination = Path(path)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     report = {
@@ -413,8 +474,22 @@ def write_status(path: str, status: str, detail: str, session: str, region: str)
         "observed_at": datetime.now(timezone.utc).isoformat(),
         "billing_note": "resource inventory is not a final invoice",
     }
-    destination.write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
-    destination.chmod(0o600)
+    for key, value in (("cleanup_deadline_epoch", cleanup_deadline_epoch), ("watchdog_pid", watchdog_pid)):
+        if value is not None:
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{key} must be a positive integer")
+            report[key] = value
+    # Same-directory rename publishes a complete, already-private JSON document.
+    with tempfile.NamedTemporaryFile(mode="w", dir=destination.parent, delete=False,
+                                     encoding="utf-8") as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(report, handle, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def parse_args(argv=None):
@@ -424,6 +499,8 @@ def parse_args(argv=None):
     state.add_argument("path")
     state.add_argument("--session", required=True)
     state.add_argument("--approval", required=True)
+    state.add_argument("--tfvars")
+    state.add_argument("--destroy-plan", action="store_true")
     inventory = subparsers.add_parser("write-inventory")
     inventory.add_argument("source")
     inventory.add_argument("target")
@@ -446,10 +523,12 @@ def parse_args(argv=None):
     tags.add_argument("--project", default="kyobo-platform-live-lab")
     status = subparsers.add_parser("write-status")
     status.add_argument("path")
-    status.add_argument("value", choices=("active", "incomplete", "completed"))
+    status.add_argument("value", choices=("active", "waiting", "cleaning", "incomplete", "completed"))
     status.add_argument("detail")
     status.add_argument("--session", required=True)
     status.add_argument("--region", required=True)
+    status.add_argument("--cleanup-deadline-epoch", type=int)
+    status.add_argument("--watchdog-pid", type=int)
     return parser.parse_args(argv)
 
 
@@ -457,7 +536,7 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     try:
         if args.command == "validate-state":
-            count = validate_state(args.path, args.session, args.approval)
+            count = validate_state(args.path, args.session, args.approval, args.tfvars, destroy_plan=args.destroy_plan)
             print(f"validated {count} session-scoped Terraform resources")
         elif args.command == "write-inventory":
             expected = {"Project": args.project, "Session": args.session, "Approval": args.approval}
@@ -483,7 +562,8 @@ def main(argv=None) -> int:
             validate_owner_tags(load(args.path), expected)
             print("validated exact Project/Session/Approval ownership tags")
         else:
-            write_status(args.path, args.value, args.detail, args.session, args.region)
+            write_status(args.path, args.value, args.detail, args.session, args.region,
+                         args.cleanup_deadline_epoch, args.watchdog_pid)
         return 0
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         print(f"BLOCKED: {exc}", file=sys.stderr)

@@ -1,0 +1,184 @@
+{
+  "variables": {
+    "eks_secrets_key_arn": "arn:aws:kms:ap-northeast-2:123456789012:key/12345678-1234-4abc-8abc-1234567890ab",
+    "session_subnet_cidr": "10.1.16.0/20",
+    "lab_vpc_id": "vpc-0123456789abcdef0",
+    "availability_zones": [
+      "ap-northeast-2a",
+      "ap-northeast-2c"
+    ],
+    "private_operator_cidr": "10.1.0.10/32",
+    "worker_route_table_id": "rtb-0123456789abcdef0"
+  },
+  "proposed": {
+    "aws_eks_cluster.lab": {
+      "encryption_config": [
+        {
+          "provider": [
+            {
+              "key_arn": "arn:aws:kms:ap-northeast-2:123456789012:key/12345678-1234-4abc-8abc-1234567890ab"
+            }
+          ],
+          "resources": [
+            "secrets"
+          ]
+        }
+      ],
+      "vpc_config": [
+        {
+          "endpoint_private_access": true,
+          "endpoint_public_access": false,
+          "security_group_ids": [
+            null
+          ],
+          "subnet_ids": [
+            null,
+            null
+          ]
+        }
+      ]
+    },
+    "aws_eks_node_group.lab": {},
+    "aws_route_table.private_db": {
+      "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "aws_route_table_association.private_db[0]": {},
+    "aws_route_table_association.private_db[1]": {},
+    "aws_route_table_association.public[0]": {},
+    "aws_route_table_association.public[1]": {},
+    "aws_route_table_association.workers[0]": {
+      "route_table_id": "rtb-0123456789abcdef0"
+    },
+    "aws_route_table_association.workers[1]": {
+      "route_table_id": "rtb-0123456789abcdef0"
+    },
+    "aws_security_group.private_operator_api": {
+      "ingress": [
+        {
+          "cidr_blocks": [
+            "10.1.0.10/32"
+          ],
+          "description": "Session operator and watchdog",
+          "from_port": 443,
+          "ipv6_cidr_blocks": null,
+          "prefix_list_ids": null,
+          "protocol": "tcp",
+          "security_groups": null,
+          "self": null,
+          "to_port": 443
+        }
+      ],
+      "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "aws_subnet.private_db[0]": {
+      "availability_zone": "ap-northeast-2a",
+      "cidr_block": "10.1.24.0/24",
+      "map_public_ip_on_launch": false,
+      "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "aws_subnet.private_db[1]": {
+      "availability_zone": "ap-northeast-2c",
+      "cidr_block": "10.1.25.0/24",
+      "map_public_ip_on_launch": false,
+      "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "aws_subnet.public[0]": {
+      "availability_zone": "ap-northeast-2a",
+      "cidr_block": "10.1.16.0/24",
+      "map_public_ip_on_launch": false,
+      "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "aws_subnet.public[1]": {
+      "availability_zone": "ap-northeast-2c",
+      "cidr_block": "10.1.17.0/24",
+      "map_public_ip_on_launch": false,
+      "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "aws_subnet.workers[0]": {
+      "availability_zone": "ap-northeast-2a",
+      "cidr_block": "10.1.20.0/24",
+      "map_public_ip_on_launch": false,
+      "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "aws_subnet.workers[1]": {
+      "availability_zone": "ap-northeast-2c",
+      "cidr_block": "10.1.21.0/24",
+      "map_public_ip_on_launch": false,
+      "vpc_id": "vpc-0123456789abcdef0"
+    }
+  },
+  "expressions": {
+    "aws_eks_cluster.lab": {
+      "vpc_config": [
+        {
+          "endpoint_private_access": {
+            "constant_value": true
+          },
+          "endpoint_public_access": {
+            "constant_value": false
+          },
+          "security_group_ids": {
+            "references": [
+              "aws_security_group.private_operator_api.id",
+              "aws_security_group.private_operator_api"
+            ]
+          },
+          "subnet_ids": {
+            "references": [
+              "aws_subnet.workers"
+            ]
+          }
+        }
+      ]
+    },
+    "aws_eks_node_group.lab": {
+      "subnet_ids": {
+        "references": [
+          "aws_subnet.workers"
+        ]
+      }
+    },
+    "aws_route_table_association.private_db": {
+      "route_table_id": {
+        "references": [
+          "aws_route_table.private_db.id",
+          "aws_route_table.private_db"
+        ]
+      },
+      "subnet_id": {
+        "references": [
+          "aws_subnet.private_db",
+          "count.index"
+        ]
+      }
+    },
+    "aws_route_table_association.public": {
+      "route_table_id": {
+        "references": [
+          "aws_route_table.public.id",
+          "aws_route_table.public"
+        ]
+      },
+      "subnet_id": {
+        "references": [
+          "aws_subnet.public",
+          "count.index"
+        ]
+      }
+    },
+    "aws_route_table_association.workers": {
+      "route_table_id": {
+        "references": [
+          "data.aws_route_table.workers.id",
+          "data.aws_route_table.workers"
+        ]
+      },
+      "subnet_id": {
+        "references": [
+          "aws_subnet.workers",
+          "count.index"
+        ]
+      }
+    }
+  }
+}

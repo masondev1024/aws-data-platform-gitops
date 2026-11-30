@@ -1,0 +1,47 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private, versioned campaign inputs and recovery state, independent of the workload VPC.
+Parameters:
+  SessionId: {Type: String, AllowedPattern: '[a-z][a-z0-9-]{5,27}'}
+  ExpectedAccount: {Type: String, AllowedPattern: '[0-9]{12}'}
+Rules:
+  Seoul:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', ap-northeast-2]
+        AssertDescription: Seoul only.
+      - Assert: !Equals [!Ref ExpectedAccount, !Ref 'AWS::AccountId']
+        AssertDescription: Dedicated approved account only.
+Resources:
+  StateBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration: {Status: Enabled}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+  RequireTLS:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt StateBucket.Arn, !Sub '${StateBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': false}}
+  Registry:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'drill-control-${SessionId}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: session_id, AttributeType: S}]
+      KeySchema: [{AttributeName: session_id, KeyType: HASH}]
+Outputs:
+  StateBucket: {Value: !Ref StateBucket}
+  Registry: {Value: !Ref Registry}

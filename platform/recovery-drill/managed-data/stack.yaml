@@ -1,0 +1,760 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Temporary Seoul recovery drill, shared transport and isolated B/C datasets.
+Parameters:
+  SessionId: {Type: String, AllowedPattern: '[a-z][a-z0-9-]{5,27}'}
+  ApprovalId: {Type: String, AllowedPattern: 'SS0-[0-9]{8}-[A-Za-z0-9._-]{3,40}'}
+  ExpectedAccountId: {Type: String, AllowedPattern: '[0-9]{12}'}
+  RunId: {Type: String, AllowedPattern: '[a-z0-9][a-z0-9-]{0,39}'}
+  FoundationStackId: {Type: String, AllowedPattern: 'arn:aws:cloudformation:ap-northeast-2:[0-9]{12}:stack/drill-foundation-[a-z0-9-]+/[a-f0-9-]{36}'}
+  VpcId: {Type: 'AWS::EC2::VPC::Id'}
+  WorkloadSubnetAId: {Type: 'AWS::EC2::Subnet::Id'}
+  WorkloadSubnetBId: {Type: 'AWS::EC2::Subnet::Id'}
+  MskSubnetCId: {Type: 'AWS::EC2::Subnet::Id'}
+  RunnerSecurityGroupId: {Type: 'AWS::EC2::SecurityGroup::Id'}
+  RunnerRoleArn: {Type: String, AllowedPattern: 'arn:aws:iam::[0-9]{12}:role/.+'}
+  KmsKeyArn: {Type: String, AllowedPattern: 'arn:aws:kms:ap-northeast-2:[0-9]{12}:key/[a-f0-9-]+'}
+Rules:
+  Identity:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', ap-northeast-2]
+        AssertDescription: Deploy in Seoul.
+      - Assert: !Equals [!Ref 'AWS::AccountId', !Ref ExpectedAccountId]
+        AssertDescription: The deployment account must match the foundation.
+      - Assert: !Not [!Equals [!Ref WorkloadSubnetAId, !Ref WorkloadSubnetBId]]
+        AssertDescription: A and B must differ.
+      - Assert: !Not [!Equals [!Ref WorkloadSubnetAId, !Ref MskSubnetCId]]
+        AssertDescription: A and C must differ.
+      - Assert: !Not [!Equals [!Ref WorkloadSubnetBId, !Ref MskSubnetCId]]
+        AssertDescription: B and C must differ.
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      BucketName: !Sub 'rd-${AWS::AccountId}-${SessionId}-${AWS::Region}'
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true}
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: 'aws:kms', KMSMasterKeyID: !Ref KmsKeyArn}
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt Bucket.Arn, !Sub '${Bucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+          - Sid: ImmutableStagedInputs
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:PutObject'
+            Resource:
+              - !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/artifacts/*'
+              - !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/manifest/*'
+              - !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/artifacts/*'
+              - !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/manifest/*'
+              - !Sub '${Bucket.Arn}/${Sweep.Prefix}budget/*'
+            Condition: {'Null': {'s3:if-none-match': 'true'}}
+  SweepRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: sweep-generated-prefix
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['s3:ListBucketVersions', 's3:ListBucketMultipartUploads']
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: ['s3:DeleteObjectVersion', 's3:AbortMultipartUpload']
+                Resource: !Sub
+                  - '${Bucket.Arn}/sessions/${SessionId}/${Uuid}/*'
+                  - Uuid: !Select [2, !Split ['/', !Ref 'AWS::StackId']]
+  SweepFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      FunctionName: !Sub 'drill-managed-data-${SessionId}-sweep'
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 840
+      Role: !GetAtt SweepRole.Arn
+      Environment:
+        Variables:
+          BUCKET: !Ref Bucket
+          STACK: !Ref 'AWS::StackId'
+          SESSION: !Ref SessionId
+          APPROVAL: !Ref ApprovalId
+          OWNER: !Ref ExpectedAccountId
+      Code:
+        ZipFile: |
+          import os
+          import boto3
+          import cfnresponse
+
+          def sweep():
+              s3 = boto3.client("s3")
+              params = dict(Bucket=os.environ["BUCKET"], ExpectedBucketOwner=os.environ["OWNER"],
+                            Prefix=prefix())
+              # Restart at the first page after deletion; interrupted sweeps are repeatable.
+              while True:
+                  uploads = s3.list_multipart_uploads(**params).get("Uploads", [])
+                  if not uploads:
+                      break
+                  for upload in uploads:
+                      s3.abort_multipart_upload(Bucket=params["Bucket"], ExpectedBucketOwner=params["ExpectedBucketOwner"],
+                                                Key=upload["Key"], UploadId=upload["UploadId"])
+              while True:
+                  page = s3.list_object_versions(**params)
+                  objects = [{"Key": v["Key"], "VersionId": v["VersionId"]}
+                             for group in ("Versions", "DeleteMarkers") for v in page.get(group, [])]
+                  if not objects:
+                      return
+                  result = s3.delete_objects(Bucket=params["Bucket"], ExpectedBucketOwner=params["ExpectedBucketOwner"],
+                                             Delete={"Objects": objects, "Quiet": True})
+                  if result.get("Errors"):
+                      raise RuntimeError("version deletion incomplete")
+
+          def prefix():
+              return "sessions/" + os.environ["SESSION"] + "/" + os.environ["STACK"].rsplit("/", 1)[1] + "/"
+
+          def handler(event, context):
+              stack = os.environ["STACK"]
+              if "ResponseURL" not in event:
+                  if event != {"stack_id": stack, "approval_id": os.environ["APPROVAL"], "session_id": os.environ["SESSION"]}:
+                      raise ValueError("cleanup identity mismatch")
+                  sweep()
+                  return {"swept": True}
+              try:
+                  if event["StackId"] != stack:
+                      raise ValueError("unexpected stack")
+                  if event["RequestType"] == "Update" and event["ResourceProperties"] != event["OldResourceProperties"]:
+                      raise ValueError("create a new drill stack for a different identity")
+                  if event["RequestType"] == "Delete":
+                      sweep()
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {"Prefix": prefix()}, stack + "/prefix")
+              except Exception as exc:
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, stack + "/prefix", reason=type(exc).__name__)
+  Sweep:
+    Type: Custom::SessionPrefix
+    Properties:
+      ServiceToken: !GetAtt SweepFunction.Arn
+      SessionId: !Ref SessionId
+      RunId: !Ref RunId
+      ApprovalId: !Ref ApprovalId
+      Bucket: !Ref Bucket
+  SparkSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      GroupDescription: Private EMR workers reach AWS TLS endpoints and session brokers
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  BrokerSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      GroupDescription: MSK IAM clients on private TCP 9098
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 9098, ToPort: 9098, SourceSecurityGroupId: !Ref RunnerSecurityGroupId}
+        - {IpProtocol: tcp, FromPort: 9098, ToPort: 9098, SourceSecurityGroupId: !Ref SparkSG}
+  BrokerPeerIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref BrokerSG
+      SourceSecurityGroupId: !Ref BrokerSG
+      IpProtocol: tcp
+      FromPort: 0
+      ToPort: 65535
+  SparkToMSK:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties: {GroupId: !Ref SparkSG, DestinationSecurityGroupId: !Ref BrokerSG, IpProtocol: tcp, FromPort: 9098, ToPort: 9098}
+  Cluster:
+    Type: AWS::MSK::Cluster
+    DependsOn: Application
+    Properties:
+      Tags:
+        Project: eks-kafka-recovery-drill
+        Session: !Ref SessionId
+        Approval: !Ref ApprovalId
+        Component: managed-data
+      ClusterName: !Sub 'rd-${SessionId}'
+      KafkaVersion: 3.9.x
+      NumberOfBrokerNodes: 3
+      BrokerNodeGroupInfo:
+        InstanceType: kafka.m7g.large
+        ClientSubnets: [!Ref WorkloadSubnetAId, !Ref WorkloadSubnetBId, !Ref MskSubnetCId]
+        SecurityGroups: [!Ref BrokerSG]
+        StorageInfo: {EBSStorageInfo: {VolumeSize: 100}}
+        ConnectivityInfo: {PublicAccess: {Type: DISABLED}}
+      ClientAuthentication:
+        Sasl: {Iam: {Enabled: true}, Scram: {Enabled: false}}
+        Unauthenticated: {Enabled: false}
+      EncryptionInfo:
+        EncryptionAtRest: {DataVolumeKMSKeyId: !Ref KmsKeyArn}
+        EncryptionInTransit: {ClientBroker: TLS, InCluster: true}
+  Application:
+    Type: AWS::EMRServerless::Application
+    DependsOn: Sweep
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      Name: !Sub 'rd-${SessionId}'
+      Type: SPARK
+      ReleaseLabel: emr-7.14.0
+      Architecture: X86_64
+      MaximumCapacity: {Cpu: '4 vCPU', Memory: '16 GB', Disk: '40 GB'}
+      SchedulerConfiguration: {MaxConcurrentRuns: 1, QueueTimeoutMinutes: 15}
+      AutoStartConfiguration: {Enabled: true}
+      AutoStopConfiguration: {Enabled: true, IdleTimeoutMinutes: 2}
+      NetworkConfiguration:
+        SubnetIds: [!Ref WorkloadSubnetAId, !Ref WorkloadSubnetBId]
+        SecurityGroupIds: [!Ref SparkSG]
+  WorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      Name: !Sub 'rd-${SessionId}'
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        BytesScannedCutoffPerQuery: 64000000
+        EngineVersion: {SelectedEngineVersion: Athena engine version 3}
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${Bucket}/${Sweep.Prefix}athena/'
+          ExpectedBucketOwner: !Ref ExpectedAccountId
+          EncryptionConfiguration: {EncryptionOption: SSE_KMS, KmsKey: !Ref KmsKeyArn}
+  KafkaTopicB:
+    Type: AWS::MSK::Topic
+    Properties:
+      ClusterArn: !Ref Cluster
+      TopicName: !Sub 'raffle.${SessionId}.${RunId}.baseline'
+      PartitionCount: 3
+      ReplicationFactor: 3
+  DatabaseB:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref ExpectedAccountId
+      DatabaseInput:
+        Name: !Join ['_', ['rd', !Join ['_', !Split ['-', !Ref SessionId]], 'baseline']]
+        LocationUri: !Sub 's3://${Bucket}/${Sweep.Prefix}${RunId}/baseline/warehouse/'
+  KafkaTopicC:
+    Type: AWS::MSK::Topic
+    Properties:
+      ClusterArn: !Ref Cluster
+      TopicName: !Sub 'raffle.${SessionId}.${RunId}.candidate'
+      PartitionCount: 3
+      ReplicationFactor: 3
+  DatabaseC:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref ExpectedAccountId
+      DatabaseInput:
+        Name: !Join ['_', ['rd', !Join ['_', !Split ['-', !Ref SessionId]], 'candidate']]
+        LocationUri: !Sub 's3://${Bucket}/${Sweep.Prefix}${RunId}/candidate/warehouse/'
+  QueryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      FunctionName: !Sub 'drill-managed-data-${SessionId}-query'
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt QueryRole.Arn
+      Environment:
+        Variables:
+          GROUP: !Ref WorkGroup
+          BUCKET: !Ref Bucket
+          PREFIX: !GetAtt Sweep.Prefix
+          OWNER: !Ref ExpectedAccountId
+          BASELINE: !Ref DatabaseB
+          CANDIDATE: !Ref DatabaseC
+      Code:
+        ZipFile: |
+          import hashlib
+          import json
+          import os
+          import re
+          import boto3
+          from botocore.exceptions import ClientError
+
+          def handler(event, context):
+              slot, arm, sql = (event[k] for k in ("slot", "arm", "sql"))
+              if type(slot) != int or not 0 <= slot < 60 or arm not in ("baseline", "candidate"):
+                  raise ValueError("invalid query reservation")
+              if not isinstance(sql, str) or not re.match(r"^\s*select\b", sql, re.I) or len(sql) > 32768:
+                  raise ValueError("expected a bounded SELECT")
+              db = os.environ[arm.upper()]
+              body = json.dumps([db, sql], separators=(",", ":")).encode()
+              digest = hashlib.sha256(body).hexdigest()
+              key = os.environ["PREFIX"] + f"budget/{slot:02d}"
+              obj = dict(Bucket=os.environ["BUCKET"], Key=key, ExpectedBucketOwner=os.environ["OWNER"])
+              s3 = boto3.client("s3")
+              try:
+                  s3.put_object(**obj, Body=digest.encode(), IfNoneMatch="*")
+              except ClientError as exc:
+                  if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                      raise
+                  if s3.get_object(**obj)["Body"].read().decode() != digest:
+                      raise ValueError("slot already reserved")
+              token = hashlib.sha256((obj["Bucket"] + "/" + key + digest).encode()).hexdigest()
+              return boto3.client("athena").start_query_execution(
+                  QueryString=sql, QueryExecutionContext={"Database": db, "Catalog": "AwsDataCatalog"},
+                  WorkGroup=os.environ["GROUP"], ClientRequestToken=token)["QueryExecutionId"]
+  SparkRoleB:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: emr-serverless.amazonaws.com}
+            Action: 'sts:AssumeRole'
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref ExpectedAccountId}, ArnLike: {'aws:SourceArn': !GetAtt Application.Arn}}
+      Policies:
+        - PolicyName: session-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['s3:GetBucketLocation']
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: ['kms:Decrypt', 'kms:GenerateDataKey']
+                Resource: !Ref KmsKeyArn
+                Condition: {StringEquals: {'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'}}
+              - Effect: Allow
+                Action: ['s3:ListBucket']
+                Resource: !GetAtt Bucket.Arn
+                Condition: {StringLike: {'s3:prefix': [!Sub '${Sweep.Prefix}${RunId}/baseline/artifacts', !Sub '${Sweep.Prefix}${RunId}/baseline/artifacts/*', !Sub '${Sweep.Prefix}${RunId}/baseline/warehouse', !Sub '${Sweep.Prefix}${RunId}/baseline/warehouse/*', !Sub '${Sweep.Prefix}${RunId}/baseline/logs', !Sub '${Sweep.Prefix}${RunId}/baseline/logs/*']}}
+              - Effect: Allow
+                Action: ['s3:GetObject']
+                Resource: [!Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/artifacts/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/warehouse/*']
+              - Effect: Allow
+                Action: ['s3:PutObject', 's3:AbortMultipartUpload', 's3:ListMultipartUploadParts']
+                Resource: !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/logs/*'
+              - Effect: Allow
+                Action: ['glue:GetDatabase', 'glue:GetTable', 'glue:GetTables']
+                Resource: [!Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseB}', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseB}/*']
+              - Effect: Allow
+                Action: ['s3:PutObject', 's3:AbortMultipartUpload', 's3:ListMultipartUploadParts', 's3:DeleteObject']
+                Resource: !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/warehouse/*'
+              - Effect: Allow
+                Action: ['glue:CreateTable', 'glue:UpdateTable']
+                Resource: [!Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseB}', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseB}/*']
+              - Effect: Allow
+                Action: ['kafka-cluster:Connect']
+                Resource: !Ref Cluster
+              - Effect: Allow
+                Action: ['kafka-cluster:ReadData', 'kafka-cluster:DescribeTopic']
+                Resource: !Ref KafkaTopicB
+              - Effect: Allow
+                Action: ['kafka-cluster:DescribeGroup', 'kafka-cluster:AlterGroup']
+                Resource: !Sub
+                  - 'arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:group/${ClusterPath}/rd-baseline-*'
+                  - ClusterPath: !Select [1, !Split [':cluster/', !Ref Cluster]]
+  ReadbackRoleB:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: emr-serverless.amazonaws.com}
+            Action: 'sts:AssumeRole'
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref ExpectedAccountId}, ArnLike: {'aws:SourceArn': !GetAtt Application.Arn}}
+      Policies:
+        - PolicyName: session-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['s3:GetBucketLocation']
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: ['kms:Decrypt', 'kms:GenerateDataKey']
+                Resource: !Ref KmsKeyArn
+                Condition: {StringEquals: {'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'}}
+              - Effect: Allow
+                Action: ['s3:ListBucket']
+                Resource: !GetAtt Bucket.Arn
+                Condition: {StringLike: {'s3:prefix': [!Sub '${Sweep.Prefix}${RunId}/baseline/artifacts', !Sub '${Sweep.Prefix}${RunId}/baseline/artifacts/*', !Sub '${Sweep.Prefix}${RunId}/baseline/warehouse', !Sub '${Sweep.Prefix}${RunId}/baseline/warehouse/*', !Sub '${Sweep.Prefix}${RunId}/baseline/logs', !Sub '${Sweep.Prefix}${RunId}/baseline/logs/*', !Sub '${Sweep.Prefix}${RunId}/baseline/manifest', !Sub '${Sweep.Prefix}${RunId}/baseline/manifest/*']}}
+              - Effect: Allow
+                Action: ['s3:GetObject']
+                Resource: [!Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/artifacts/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/warehouse/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/manifest/*']
+              - Effect: Allow
+                Action: ['s3:PutObject', 's3:AbortMultipartUpload', 's3:ListMultipartUploadParts']
+                Resource: !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/logs/*'
+              - Effect: Allow
+                Action: ['glue:GetDatabase', 'glue:GetTable', 'glue:GetTables']
+                Resource: [!Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseB}', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseB}/*']
+  SparkRoleC:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: emr-serverless.amazonaws.com}
+            Action: 'sts:AssumeRole'
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref ExpectedAccountId}, ArnLike: {'aws:SourceArn': !GetAtt Application.Arn}}
+      Policies:
+        - PolicyName: session-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['s3:GetBucketLocation']
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: ['kms:Decrypt', 'kms:GenerateDataKey']
+                Resource: !Ref KmsKeyArn
+                Condition: {StringEquals: {'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'}}
+              - Effect: Allow
+                Action: ['s3:ListBucket']
+                Resource: !GetAtt Bucket.Arn
+                Condition: {StringLike: {'s3:prefix': [!Sub '${Sweep.Prefix}${RunId}/candidate/artifacts', !Sub '${Sweep.Prefix}${RunId}/candidate/artifacts/*', !Sub '${Sweep.Prefix}${RunId}/candidate/warehouse', !Sub '${Sweep.Prefix}${RunId}/candidate/warehouse/*', !Sub '${Sweep.Prefix}${RunId}/candidate/logs', !Sub '${Sweep.Prefix}${RunId}/candidate/logs/*']}}
+              - Effect: Allow
+                Action: ['s3:GetObject']
+                Resource: [!Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/artifacts/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/warehouse/*']
+              - Effect: Allow
+                Action: ['s3:PutObject', 's3:AbortMultipartUpload', 's3:ListMultipartUploadParts']
+                Resource: !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/logs/*'
+              - Effect: Allow
+                Action: ['glue:GetDatabase', 'glue:GetTable', 'glue:GetTables']
+                Resource: [!Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseC}', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseC}/*']
+              - Effect: Allow
+                Action: ['s3:PutObject', 's3:AbortMultipartUpload', 's3:ListMultipartUploadParts', 's3:DeleteObject']
+                Resource: !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/warehouse/*'
+              - Effect: Allow
+                Action: ['glue:CreateTable', 'glue:UpdateTable']
+                Resource: [!Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseC}', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseC}/*']
+              - Effect: Allow
+                Action: ['kafka-cluster:Connect']
+                Resource: !Ref Cluster
+              - Effect: Allow
+                Action: ['kafka-cluster:ReadData', 'kafka-cluster:DescribeTopic']
+                Resource: !Ref KafkaTopicC
+              - Effect: Allow
+                Action: ['kafka-cluster:DescribeGroup', 'kafka-cluster:AlterGroup']
+                Resource: !Sub
+                  - 'arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:group/${ClusterPath}/rd-candidate-*'
+                  - ClusterPath: !Select [1, !Split [':cluster/', !Ref Cluster]]
+  ReadbackRoleC:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: emr-serverless.amazonaws.com}
+            Action: 'sts:AssumeRole'
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref ExpectedAccountId}, ArnLike: {'aws:SourceArn': !GetAtt Application.Arn}}
+      Policies:
+        - PolicyName: session-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['s3:GetBucketLocation']
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: ['kms:Decrypt', 'kms:GenerateDataKey']
+                Resource: !Ref KmsKeyArn
+                Condition: {StringEquals: {'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'}}
+              - Effect: Allow
+                Action: ['s3:ListBucket']
+                Resource: !GetAtt Bucket.Arn
+                Condition: {StringLike: {'s3:prefix': [!Sub '${Sweep.Prefix}${RunId}/candidate/artifacts', !Sub '${Sweep.Prefix}${RunId}/candidate/artifacts/*', !Sub '${Sweep.Prefix}${RunId}/candidate/warehouse', !Sub '${Sweep.Prefix}${RunId}/candidate/warehouse/*', !Sub '${Sweep.Prefix}${RunId}/candidate/logs', !Sub '${Sweep.Prefix}${RunId}/candidate/logs/*', !Sub '${Sweep.Prefix}${RunId}/candidate/manifest', !Sub '${Sweep.Prefix}${RunId}/candidate/manifest/*']}}
+              - Effect: Allow
+                Action: ['s3:GetObject']
+                Resource: [!Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/artifacts/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/warehouse/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/manifest/*']
+              - Effect: Allow
+                Action: ['s3:PutObject', 's3:AbortMultipartUpload', 's3:ListMultipartUploadParts']
+                Resource: !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/logs/*'
+              - Effect: Allow
+                Action: ['glue:GetDatabase', 'glue:GetTable', 'glue:GetTables']
+                Resource: [!Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseC}', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseC}/*']
+  RelayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Ref RunnerRoleArn}
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: session-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'kafka:GetBootstrapBrokers'
+                Resource: '*'
+                Condition: {StringEquals: {'aws:RequestedRegion': ap-northeast-2}}
+              - Effect: Allow
+                Action: 'kafka:DescribeClusterV2'
+                Resource: !Ref Cluster
+              - Effect: Allow
+                Action: ['kafka-cluster:Connect', 'kafka-cluster:WriteDataIdempotently']
+                Resource: !Ref Cluster
+              - Effect: Allow
+                Action: ['kafka-cluster:DescribeTopic', 'kafka-cluster:WriteData', 'kafka-cluster:ReadData']
+                Resource: [!Ref KafkaTopicB, !Ref KafkaTopicC]
+              - Effect: Allow
+                Action: ['kafka-cluster:DescribeGroup', 'kafka-cluster:AlterGroup']
+                Resource:
+                  - !Sub
+                    - 'arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:group/${ClusterPath}/raffle.${SessionId}.${RunId}.baseline.relay'
+                    - ClusterPath: !Select [1, !Split [':cluster/', !Ref Cluster]]
+                  - !Sub
+                    - 'arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:group/${ClusterPath}/raffle.${SessionId}.${RunId}.candidate.relay'
+                    - ClusterPath: !Select [1, !Split [':cluster/', !Ref Cluster]]
+  CallerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Ref RunnerRoleArn}
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: session-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['cloudformation:DescribeStacks']
+                Resource: !Ref AWS::StackId
+              - Effect: Allow
+                Action: 'kafka:GetBootstrapBrokers'
+                Resource: '*'
+                Condition: {StringEquals: {'aws:RequestedRegion': ap-northeast-2}}
+              - Effect: Allow
+                Action: ['iam:PassRole']
+                Resource: [!GetAtt SparkRoleB.Arn, !GetAtt SparkRoleC.Arn, !GetAtt ReadbackRoleB.Arn, !GetAtt ReadbackRoleC.Arn]
+                Condition: {StringEquals: {'iam:PassedToService': emr-serverless.amazonaws.com}}
+              - Effect: Allow
+                Action: ['emr-serverless:GetApplication', 'emr-serverless:StartApplication', 'emr-serverless:StartJobRun', 'emr-serverless:ListJobRuns']
+                Resource: !GetAtt Application.Arn
+              - Effect: Allow
+                Action: ['emr-serverless:GetJobRun', 'emr-serverless:CancelJobRun']
+                Resource: !Sub '${Application.Arn}/jobruns/*'
+              - Effect: Allow
+                Action: ['lambda:InvokeFunction']
+                Resource: !GetAtt QueryFunction.Arn
+              - Effect: Allow
+                Action: ['athena:GetWorkGroup', 'athena:GetQueryExecution', 'athena:GetQueryResults', 'athena:StopQueryExecution']
+                Resource: !Sub 'arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${WorkGroup}'
+              - Effect: Allow
+                Action: ['kms:Decrypt', 'kms:GenerateDataKey']
+                Resource: !Ref KmsKeyArn
+                Condition: {StringEquals: {'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'}}
+              - Effect: Allow
+                Action: ['s3:GetBucketLocation']
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: ['s3:ListBucket']
+                Resource: !GetAtt Bucket.Arn
+                Condition: {StringLike: {'s3:prefix': [!Sub '${Sweep.Prefix}*']}}
+              - Effect: Allow
+                Action: ['s3:GetObject']
+                Resource: [!Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/artifacts/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/manifest/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/artifacts/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/manifest/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/logs/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/logs/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}athena/*']
+              - Effect: Allow
+                Action: ['s3:PutObject']
+                Resource: [!Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/artifacts/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/manifest/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/artifacts/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/manifest/*']
+  RunnerDelegation:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'managed-data-${SessionId}'
+      Roles: [!Select [1, !Split ['role/', !Ref RunnerRoleArn]]]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: 'cloudformation:DescribeStacks'
+            Resource: !Ref 'AWS::StackId'
+          - Effect: Allow
+            Action: 'sts:AssumeRole'
+            Resource: [!GetAtt CallerRole.Arn, !GetAtt RelayRole.Arn]
+  QueryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: managed-data}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: session-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['athena:StartQueryExecution', 'athena:GetWorkGroup']
+                Resource: !Sub 'arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${WorkGroup}'
+              - Effect: Allow
+                Action: ['athena:GetDataCatalog']
+                Resource: !Sub 'arn:aws:athena:${AWS::Region}:${AWS::AccountId}:datacatalog/AwsDataCatalog'
+              - Effect: Allow
+                Action: ['glue:GetDatabase', 'glue:GetTable', 'glue:GetTables', 'glue:GetPartitions', 'glue:GetPartition', 'glue:BatchGetPartition']
+                Resource: [!Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseB}', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${DatabaseC}', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseB}/*', !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${DatabaseC}/*']
+              - Effect: Allow
+                Action: ['kms:Decrypt', 'kms:GenerateDataKey']
+                Resource: !Ref KmsKeyArn
+                Condition: {StringEquals: {'kms:ViaService': !Sub 's3.${AWS::Region}.amazonaws.com'}}
+              - Effect: Allow
+                Action: ['s3:GetBucketLocation']
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: ['s3:ListBucketMultipartUploads']
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: ['s3:ListBucket']
+                Resource: !GetAtt Bucket.Arn
+                Condition: {StringLikeIfExists: {'s3:prefix': [!Sub '${Sweep.Prefix}*']}}
+              - Effect: Allow
+                Action: ['s3:GetObject']
+                Resource: [!Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/baseline/warehouse/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}${RunId}/candidate/warehouse/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}athena/*', !Sub '${Bucket.Arn}/${Sweep.Prefix}budget/*']
+              - Effect: Allow
+                Action: ['s3:PutObject']
+                Resource: !Sub '${Bucket.Arn}/${Sweep.Prefix}budget/*'
+              - Effect: Allow
+                Action: ['s3:PutObject', 's3:AbortMultipartUpload', 's3:ListMultipartUploadParts']
+                Resource: !Sub '${Bucket.Arn}/${Sweep.Prefix}athena/*'
+Outputs:
+  SparkRoleBArn:
+    Value: !GetAtt SparkRoleB.Arn
+  ReadbackRoleBArn:
+    Value: !GetAtt ReadbackRoleB.Arn
+  PrefixB:
+    Value: !Sub 's3://${Bucket}/${Sweep.Prefix}${RunId}/baseline/'
+  TopicB:
+    Value: !Sub 'raffle.${SessionId}.${RunId}.baseline'
+  DatabaseB:
+    Value: !Ref DatabaseB
+  SparkRoleCArn:
+    Value: !GetAtt SparkRoleC.Arn
+  ReadbackRoleCArn:
+    Value: !GetAtt ReadbackRoleC.Arn
+  PrefixC:
+    Value: !Sub 's3://${Bucket}/${Sweep.Prefix}${RunId}/candidate/'
+  TopicC:
+    Value: !Sub 'raffle.${SessionId}.${RunId}.candidate'
+  DatabaseC:
+    Value: !Ref DatabaseC
+  FoundationStackId:
+    Value: !Ref FoundationStackId
+  BucketName:
+    Value: !Ref Bucket
+  SessionPrefix:
+    Value: !GetAtt Sweep.Prefix
+  SessionId:
+    Value: !Ref SessionId
+  ApprovalId:
+    Value: !Ref ApprovalId
+  RunId:
+    Value: !Ref RunId
+  ClusterArn:
+    Value: !Ref Cluster
+  ApplicationId:
+    Value: !Ref Application
+  WorkGroup:
+    Value: !Ref WorkGroup
+  CallerRoleArn:
+    Value: !GetAtt CallerRole.Arn
+  RelayRoleArn:
+    Value: !GetAtt RelayRole.Arn
+  SparkRoleArn:
+    Value: !GetAtt SparkRoleC.Arn
+  ReadbackRoleArn:
+    Value: !GetAtt ReadbackRoleC.Arn
+  QueryFunctionArn:
+    Value: !GetAtt QueryFunction.Arn
+  SweepFunctionArn:
+    Value: !GetAtt SweepFunction.Arn
+  KmsKeyArn:
+    Value: !Ref KmsKeyArn

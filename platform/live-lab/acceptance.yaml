@@ -1,11 +1,17 @@
 version: 2
 scope: ephemeral-seoul-live-lab
 status: live-tested-with-caveats-cleanup-complete
+current_network_profile_validation: offline-guards-only-pending-approved-private-run
 current_delivery_validation: pending-live-gitops-run
 execution_window:
   region: ap-northeast-2
   max_hours: 3
-  start_cleanup_by_hours: 2
+  default_hours_including_cleanup: 2.5
+  default_start_cleanup_by_hours_from_preparation: 1.5
+  reserved_cleanup_hours: 1
+  network_prerequisites: "scripts/private_network.py"
+  network_inputs: "terraform/example.auto.tfvars.example"
+  network_resources: "terraform/main.tf"
   planning_ceiling_usd_pre_tax: 5.50
   minimum_reserve_usd: 1.00
   hard_aws_spend_cap: false
@@ -13,7 +19,9 @@ positive_acceptance:
   - name: account_region_cost_gate
     evidence: "Identity and plan target only the approved AWS account and Seoul region; estimate including at least USD 1 reserve is <= USD 5.50 before apply. Historical six-hour results below are not the current execution budget."
   - name: isolated_multiaz_database
-    evidence: "Private RDS MySQL writer is Multi-AZ and a distinct single-AZ asynchronous read replica exists; no NAT or public RDS endpoint exists."
+    evidence: "Private RDS MySQL writer is Multi-AZ and a distinct single-AZ asynchronous read replica exists; RDS subnets use a session local-only route table. Worker subnets use the approved existing NAT."
+  - name: private_control_plane
+    evidence: "All six session subnets disable automatic public IPv4. The worker/API subnets use the existing private route table. Secrets use the approved CMK. The operator proves pre-apply private TCP/443 and verifies the real private EKS endpoint and CA after creation."
   - name: verified_db_tls_and_least_privilege
     evidence: "App, migration and scheduled-job connections verify RDS CA and hostname; runtime account is separate from migration admin and has only required DML grants."
   - name: https_secure_cookie

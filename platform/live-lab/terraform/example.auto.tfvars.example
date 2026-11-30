@@ -1,11 +1,11 @@
 aws_region            = "ap-northeast-2"
 aws_account_id        = "000000000000"
 operator_cidr         = "203.0.113.10/32"
-operator_name         = "mason"
-approval_id           = "SS0-20260923-pending"
+operator_name         = "example-operator"
+approval_id           = "SS0-20000101-example"
 session_id            = "kyobo-lab-0001"
 cost_budget_usd       = 5.50
-max_session_hours     = 3
+max_session_hours     = 2.5
 recovery_contact      = "operator-recovery"
 apply_approval_phrase = "PLAN_ONLY"
 availability_zones    = ["ap-northeast-2a", "ap-northeast-2c"]
@@ -24,3 +24,13 @@ db_password_wo_version                 = 1
 # COUNT is the default. Switch to BLOCK only after baseline traffic and Count
 # evidence have been captured for the same ALB.
 waf_enforcement_mode = "COUNT"
+
+# Replace with existing dedicated network and key identifiers from the owner.
+lab_vpc_id            = "vpc-0123456789abcdef0"
+worker_route_table_id = "rtb-0123456789abcdef0"
+nat_gateway_id        = "nat-0123456789abcdef0"
+session_subnet_cidr   = "10.72.16.0/20"
+private_operator_cidr = "10.72.0.10/32"
+management_probe_ip   = "10.72.0.20"
+eks_secrets_key_arn   = "arn:aws:kms:ap-northeast-2:000000000000:key/12345678-1234-4abc-8abc-1234567890ab"
+session_started_epoch = 1 # prepare_session.sh captures the actual start

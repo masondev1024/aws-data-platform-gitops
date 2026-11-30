@@ -30,7 +30,20 @@ RATES = {
     "ecr_gb_month": 0.10,
     "cloudwatch_custom_metric_month": 0.30,
     "rds_t3_surplus_vcpu_hour": 0.075,
+    "existing_nat_processing_gb": 0.07,
+    "inter_az_transfer_gb": 0.02,
 }
+
+
+def session_deadline(tfvars: dict) -> int:
+    """Return the absolute cleanup epoch, reserving the final hour for teardown."""
+    start = tfvars.get("session_started_epoch")
+    hours = tfvars.get("max_session_hours")
+    if type(start) is not int or start <= 0:
+        raise ValueError("session_started_epoch must be a positive integer Unix epoch")
+    if type(hours) not in (int, float) or not 1 <= hours <= 3:
+        raise ValueError("max_session_hours must be between 1 and 3 including cleanup")
+    return start + math.floor(hours * 3600) - 3600
 
 
 def estimate(hours: float, requests: int, budget: float, reserve: float) -> dict:
@@ -65,9 +78,12 @@ def estimate(hours: float, requests: int, budget: float, reserve: float) -> dict
         "CloudWatch custom metric allowance, 4 metrics": 4 * RATES["cloudwatch_custom_metric_month"] * hours / MONTH_HOURS,
         "RDS burst CPU-credit worst-case allowance, 3 x 2 vCPU": 3 * 2 * RATES["rds_t3_surplus_vcpu_hour"] * hours,
         "Public data transfer and small unmodeled usage allowance": 0.10,
+        "Existing NAT gateway processing, 8 GB": 8 * RATES["existing_nat_processing_gb"],
+        "Inter-AZ transfer for NAT egress, 8 GB": 8 * RATES["inter_az_transfer_gb"],
+        "KMS request allowance": 0.03,
     }
-    base = round(sum(items.values()), 4)
-    planning_total = round(base + reserve, 4)
+    base = math.fsum(items.values())
+    planning_total = base + reserve
     return {
         "schema_version": 1,
         "price_list_snapshot_date": SNAPSHOT_DATE.isoformat(),
@@ -80,14 +96,14 @@ def estimate(hours: float, requests: int, budget: float, reserve: float) -> dict
         "request_ceiling": 200_000,
         "requests_estimated": requests,
         "budget_usd": budget,
-        "base_estimate_usd": base,
+        "base_estimate_usd": round(base, 4),
         "uncertainty_reserve_usd": reserve,
-        "planning_total_usd": planning_total,
+        "planning_total_usd": round(planning_total, 4),
         "within_budget": planning_total <= budget,
         "line_items_usd": {name: round(amount, 4) for name, amount in items.items()},
         "limitations": [
             "A planning estimate, not AWS Cost Explorer or an invoice.",
-            "The estimate assumes the two-node pool stays fixed and uses no NAT Gateway, Bastion, managed Prometheus, or persistent Grafana storage.",
+            "The two fixed nodes use an existing NAT gateway and KMS key. The session pays incremental processing, transfer and request costs; shared infrastructure hourly charges are assumed to be funded separately.",
             "Taxes, delayed deletion, failed cleanup, additional ALB scaling, extra traffic, and changed AWS rates can increase charges.",
             "Refresh AWS Price List rates and re-run immediately before apply; stop if an actual plan value or rate is outside these assumptions.",
         ],
@@ -103,7 +119,7 @@ def estimate(hours: float, requests: int, budget: float, reserve: float) -> dict
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hours", type=float, default=3)
+    parser.add_argument("--hours", type=float, default=2.5)
     parser.add_argument("--requests", type=int, default=200_000)
     parser.add_argument("--budget", type=float, default=5.50)
     parser.add_argument("--reserve", type=float, default=1.00)

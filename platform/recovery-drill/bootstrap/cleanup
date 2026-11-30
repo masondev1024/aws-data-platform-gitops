@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+umask 077
+exec env -i HOME=/root LANG=C.UTF-8 AWS_REGION=ap-northeast-2 AWS_DEFAULT_REGION=ap-northeast-2 \
+  AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true \
+  PYTHONDONTWRITEBYTECODE=1 PATH=/opt/recovery-drill/venv/bin:/opt/recovery-drill/bin:/usr/local/bin:/usr/bin:/bin \
+  /opt/recovery-drill/venv/bin/python /opt/recovery-drill/checkout/platform/recovery-drill/bootstrap/host.py cleanup "$@"

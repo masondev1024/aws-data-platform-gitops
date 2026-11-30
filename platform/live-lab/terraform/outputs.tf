@@ -5,7 +5,7 @@ output "cluster_name" {
 
 output "vpc_id" {
   description = "VPC ID passed explicitly to the AWS Load Balancer Controller to avoid relying on EC2 metadata discovery."
-  value       = aws_vpc.lab.id
+  value       = data.aws_vpc.lab.id
 }
 
 output "ecr_repository_url" {
