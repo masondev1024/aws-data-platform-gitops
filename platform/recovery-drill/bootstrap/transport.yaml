@@ -1,0 +1,75 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Version-pinned bootstrap and fixed action transport for one private recovery runner.
+Parameters:
+  SessionId: {Type: String, AllowedPattern: '[a-z][a-z0-9-]{5,27}'}
+  ApprovalId: {Type: String, AllowedPattern: 'SS0-[0-9]{8}-[A-Za-z0-9._-]{3,40}'}
+  ExpectedAccountId: {Type: String, AllowedPattern: '[0-9]{12}'}
+  CoordinatorBucket: {Type: String, AllowedPattern: '[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]'}
+  RunnerInstanceId: {Type: 'AWS::EC2::Instance::Id'}
+  RunnerRoleName: {Type: String, AllowedPattern: '[a-zA-Z0-9+=,.@_-]{1,64}'}
+Rules:
+  Scope:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', ap-northeast-2]
+        AssertDescription: Deploy only in Seoul.
+      - Assert: !Equals [!Ref 'AWS::AccountId', !Ref ExpectedAccountId]
+        AssertDescription: Deploy only in the approved account.
+Resources:
+  BootstrapRead:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'drill-bootstrap-${SessionId}'
+      Roles: [!Ref RunnerRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: s3:GetObjectVersion
+            Resource: !Sub 'arn:aws:s3:::${CoordinatorBucket}/runs/${SessionId}/bootstrap/*'
+            Condition: {StringEquals: {'s3:ResourceAccount': !Ref ExpectedAccountId}}
+  BootstrapDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      Name: !Sub 'drill-bootstrap-${SessionId}'
+      DocumentType: Command
+      DocumentFormat: JSON
+      Content:
+        schemaVersion: '2.2'
+        description: Fetch a verified session bundle or execute one enumerated request on its private runner.
+        parameters:
+          Kind: {type: String, allowedValues: [bundle, request], interpolationType: ENV_VAR}
+          Digest: {type: String, allowedPattern: '^[a-f0-9]{64}$', interpolationType: ENV_VAR}
+          Version: {type: String, allowedPattern: '^[A-Za-z0-9._~+/=-]{1,1000}[A-Za-z0-9._~+/=-]{0,24}$', interpolationType: ENV_VAR}
+        mainSteps:
+          - action: aws:runShellScript
+            name: recovery
+            inputs:
+              timeoutSeconds: '28800'
+              runCommand:
+                - !Sub |
+                  set -eu
+                  umask 077
+                  test "$(id -u)" = 0
+                  test "$SSM_Version" != null
+                  export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true
+                  unset AWS_CA_BUNDLE AWS_DEFAULT_REGION AWS_SECURITY_TOKEN AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE BOTO_CONFIG
+                  unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_EC2_METADATA_SERVICE_ENDPOINT
+                  export AWS_REGION=ap-northeast-2 AWS_EC2_METADATA_DISABLED=false
+                  token=$(curl --noproxy '*' --max-time 3 -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)
+                  node=$(curl --noproxy '*' --max-time 3 -fsS -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+                  test "$node" = '${RunnerInstanceId}'
+                  test "$(aws sts get-caller-identity --query Arn --output text)" = 'arn:aws:sts::${ExpectedAccountId}:assumed-role/${RunnerRoleName}/${RunnerInstanceId}'
+                  work=$(mktemp -d)
+                  trap 'rm -rf "$work"' EXIT
+                  case "$SSM_Kind" in bundle) ext=tgz;; request) ext=json;; *) exit 2;; esac
+                  version=$(aws s3api get-object --expected-bucket-owner '${ExpectedAccountId}' --bucket '${CoordinatorBucket}' --key "runs/${SessionId}/bootstrap/$SSM_Kind/$SSM_Digest.$ext" --version-id "$SSM_Version" --query VersionId --output text "$work/input")
+                  test "$version" = "$SSM_Version"
+                  echo "$SSM_Digest  $work/input" | sha256sum -c --status
+                  if [ "$SSM_Kind" = bundle ]; then
+                    tar -xzOf "$work/input" tree/platform/recovery-drill/bootstrap/install.sh > "$work/install.sh"
+                    /bin/bash "$work/install.sh" "$work/input" '${ExpectedAccountId}' '${CoordinatorBucket}' '${SessionId}' '${ApprovalId}' '${RunnerInstanceId}'
+                  else
+                    PYTHONDONTWRITEBYTECODE=1 /opt/recovery-drill/venv/bin/python /opt/recovery-drill/checkout/platform/recovery-drill/bootstrap/host.py "$work/input"
+                  fi
+Outputs:
+  Document: {Value: !Ref BootstrapDocument}

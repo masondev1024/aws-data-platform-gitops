@@ -3,7 +3,7 @@
 
 Run after the interval ends. Example (epochs/context supplied by the operator):
   python3 platform/live-lab/scripts/capture_capacity.py --start START --end END \
-    --profile develope-test --account ACCOUNT --region REGION --session SESSION --approval APPROVAL \
+    --profile PROFILE --account ACCOUNT --region REGION --session SESSION --approval APPROVAL \
     --context arn:aws:eks:REGION:ACCOUNT:cluster/kyobo-SESSION \
     --service canary --output DIRECTORY
 

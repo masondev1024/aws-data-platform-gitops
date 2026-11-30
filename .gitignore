@@ -28,3 +28,11 @@ docs/
 PORTFOLIO_ENGINEERING_JOURNEY.md
 loadtest/README.md
 platform/golden-path/README.md
+
+# Keep private campaign inputs, receipts and raw drill outputs on the operator host.
+/outputs/
+/platform/recovery-drill/evidence/
+/platform/recovery-drill/outputs/
+*.tfplan
+*.tfstate.*
+*.auto.tfvars.json

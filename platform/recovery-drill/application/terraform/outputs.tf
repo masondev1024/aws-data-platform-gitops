@@ -1,0 +1,1 @@
+../../../live-lab/terraform/outputs.tf

@@ -13,17 +13,17 @@ import live_lab_lifecycle
 
 EXPECTED = {
     "Project": "kyobo-platform-live-lab",
-    "Session": "live-260923-test",
-    "Approval": "SS0-20260923-codex-live-lab",
+    "Session": "live-example-test",
+    "Approval": "SS0-20000101-example-lab",
 }
-ACCOUNT_ID = "854745312525"
+ACCOUNT_ID = "123456789012"
 ARN = f"arn:aws:ec2:ap-northeast-2:{ACCOUNT_ID}:security-group-rule/sgr-1234567890abcdef0"
 RULE_ID = "sgr-1234567890abcdef0"
 SECRET_ARN = (
     f"arn:aws:secretsmanager:ap-northeast-2:{ACCOUNT_ID}:secret:"
-    "kyobo-live-lab/live-260923-test/mysql-master-password-Ab12Cd"
+    "kyobo-live-lab/live-example-test/mysql-master-password-Ab12Cd"
 )
-SUBNET_ID = "subnet-04633ca8b9b1e0aef"
+SUBNET_ID = "subnet-0123456789abcdef0"
 SUBNET_ARN = f"arn:aws:ec2:ap-northeast-2:{ACCOUNT_ID}:subnet/{SUBNET_ID}"
 
 
@@ -72,7 +72,7 @@ def test_reconcile_inventory_separates_deleted_rule_from_historical_tag_index(tm
     calls = []
 
     result = live_lab_lifecycle.reconcile_inventory(
-        str(source), str(target), EXPECTED, profile="develope-test", region="ap-northeast-2",
+        str(source), str(target), EXPECTED, profile="test-profile", region="ap-northeast-2",
         account_id=ACCOUNT_ID, aws_runner=runner(not_found, calls=calls),
     )
 
@@ -101,7 +101,7 @@ def test_reconcile_inventory_separates_deleted_secret_from_historical_tag_index(
         )
 
     result = live_lab_lifecycle.reconcile_inventory(
-        str(source), str(target), EXPECTED, profile="develope-test", region="ap-northeast-2",
+        str(source), str(target), EXPECTED, profile="test-profile", region="ap-northeast-2",
         account_id=ACCOUNT_ID, aws_runner=runner(not_found_secret, calls=calls),
     )
 
@@ -125,7 +125,7 @@ def test_reconcile_inventory_separates_deleted_subnet_from_historical_tag_index(
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(not_found_subnet, calls=calls),
     )
     report = json.loads((tmp_path / "inventory.json").read_text(encoding="utf-8"))
@@ -148,7 +148,7 @@ def test_reconcile_inventory_subnet_success_requires_exact_identity(tmp_path, re
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(describe),
     )
     assert result == expected
@@ -162,7 +162,7 @@ def test_reconcile_inventory_subnet_access_denied_stays_unresolved(tmp_path):
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(access_denied),
     )
     assert result == {"live": 0, "stale": 0, "unresolved": 1}
@@ -176,7 +176,7 @@ def test_reconcile_inventory_keeps_live_secret_as_residual(tmp_path):
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(describe_secret),
     )
 
@@ -193,7 +193,7 @@ def test_reconcile_inventory_fails_closed_on_ambiguous_secret_response(tmp_path)
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(describe_wrong_secret),
     )
 
@@ -208,7 +208,7 @@ def test_reconcile_inventory_fails_closed_on_caller_account_mismatch(tmp_path):
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(not_found, account_id="999999999999", calls=calls),
     )
 
@@ -235,7 +235,7 @@ def test_empty_inventory_still_fails_closed_when_identity_is_not_verified(
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=aws_runner,
     )
 
@@ -258,7 +258,7 @@ def test_reconcile_inventory_preserves_unknowns_over_previous_report(tmp_path):
     calls = []
 
     result = live_lab_lifecycle.reconcile_inventory(
-        str(source), str(target), EXPECTED, profile="develope-test", region="ap-northeast-2",
+        str(source), str(target), EXPECTED, profile="test-profile", region="ap-northeast-2",
         account_id=ACCOUNT_ID, aws_runner=runner(not_found, calls=calls),
     )
 
@@ -284,7 +284,7 @@ def test_reconcile_inventory_keeps_existing_tagged_resources_live(tmp_path):
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(describe),
     )
 
@@ -312,7 +312,7 @@ def test_reconcile_inventory_never_treats_ambiguous_ec2_success_as_absence(tmp_p
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(describe),
     )
 
@@ -324,8 +324,8 @@ def test_reconcile_inventory_never_treats_ambiguous_ec2_success_as_absence(tmp_p
 
 @pytest.mark.parametrize("arn", [
     "arn:aws:ec2:ap-northeast-2:999999999999:security-group-rule/sgr-1234567890abcdef0",
-    "arn:aws-us-gov:ec2:ap-northeast-2:854745312525:security-group-rule/sgr-1234567890abcdef0",
-    "arn:aws:ec2:us-east-1:854745312525:security-group-rule/sgr-1234567890abcdef0",
+    "arn:aws-us-gov:ec2:ap-northeast-2:123456789012:security-group-rule/sgr-1234567890abcdef0",
+    "arn:aws:ec2:us-east-1:123456789012:security-group-rule/sgr-1234567890abcdef0",
 ])
 def test_reconcile_inventory_fails_closed_when_candidate_arn_is_out_of_scope(tmp_path, arn):
     source = source_file(tmp_path, arn=arn)
@@ -333,7 +333,7 @@ def test_reconcile_inventory_fails_closed_when_candidate_arn_is_out_of_scope(tmp
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(not_found, calls=calls),
     )
 
@@ -351,7 +351,7 @@ def test_reconcile_inventory_records_ec2_authorization_failure_as_unknown(tmp_pa
 
     result = live_lab_lifecycle.reconcile_inventory(
         str(source), str(tmp_path / "inventory.json"), EXPECTED,
-        profile="develope-test", region="ap-northeast-2", account_id=ACCOUNT_ID,
+        profile="test-profile", region="ap-northeast-2", account_id=ACCOUNT_ID,
         aws_runner=runner(access_denied),
     )
 

@@ -9,7 +9,11 @@ cd "$repo_root"
 AWS_REGION="${AWS_REGION:-ap-northeast-2}"
 [[ "$AWS_REGION" == ap-northeast-2 ]] || { echo "BLOCKED: only the approved Seoul region is allowed." >&2; exit 2; }
 
-SESSION_HOURS="${SESSION_HOURS:-3}"
+export LIVE_LAB_STARTED_EPOCH="$(date +%s)"
+for name in LAB_VPC_ID WORKER_ROUTE_TABLE_ID NAT_GATEWAY_ID SESSION_SUBNET_CIDR PRIVATE_OPERATOR_CIDR MANAGEMENT_PROBE_IP EKS_SECRETS_KEY_ARN; do
+  [[ -n "$(printenv "$name")" ]] || { echo "BLOCKED: export $name from the dedicated lab owner." >&2; exit 2; }
+done
+SESSION_HOURS="${SESSION_HOURS:-2.5}"
 SESSION_BUDGET_USD="${SESSION_BUDGET_USD:-5.50}"
 SESSION_RESERVE_USD="${SESSION_RESERVE_USD:-1.00}"
 SESSION_REQUESTS="${SESSION_REQUESTS:-200000}"
@@ -57,12 +61,18 @@ export LIVE_LAB_ACCOUNT="$EXPECTED_ACCOUNT_ID" LIVE_LAB_REGION="$AWS_REGION" LIV
 export LIVE_LAB_APPROVAL="$APPROVAL_ID" LIVE_LAB_OPERATOR="$OPERATOR_NAME" LIVE_LAB_RECOVERY="$RECOVERY_CONTACT"
 export LIVE_LAB_CIDR="$OPERATOR_CIDR" LIVE_LAB_AZS="$azs"
 export LIVE_LAB_SECRET_ID="kyobo-live-lab/${SESSION_ID}/mysql-master-password"
-python3 - "$session_file" <<'PY'
+temporary="$(mktemp "platform/live-lab/evidence/.inputs-XXXXXXXX")"
+trap 'rm -f "$temporary"' EXIT
+python3 - "$temporary" <<'PY'
 import json
 import os
 import sys
 
 values = {
+    **{name.lower(): os.environ[name] for name in (
+        "LAB_VPC_ID", "WORKER_ROUTE_TABLE_ID", "NAT_GATEWAY_ID", "SESSION_SUBNET_CIDR",
+        "PRIVATE_OPERATOR_CIDR", "MANAGEMENT_PROBE_IP", "EKS_SECRETS_KEY_ARN")},
+    "session_started_epoch": int(os.environ["LIVE_LAB_STARTED_EPOCH"]),
     "aws_region": os.environ["LIVE_LAB_REGION"],
     "aws_account_id": os.environ["LIVE_LAB_ACCOUNT"],
     "operator_cidr": os.environ["LIVE_LAB_CIDR"],
@@ -76,13 +86,15 @@ values = {
     "max_session_hours": float(os.environ["LIVE_LAB_HOURS"]),
     "cost_budget_usd": float(os.environ["LIVE_LAB_BUDGET"]),
 }
-with open(sys.argv[1], "x", encoding="utf-8") as handle:
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
     json.dump(values, handle, indent=2, sort_keys=True)
     handle.write("\n")
 os.chmod(sys.argv[1], 0o600)
 PY
 
+python3 platform/live-lab/scripts/private_network.py "$temporary" --profile "$AWS_PROFILE"
+ln "$temporary" "$session_file"
 echo "Prepared protected, non-secret Terraform session inputs at $session_file"
 echo "AWS account: $EXPECTED_ACCOUNT_ID; region: $AWS_REGION; operator ARN: $caller_arn"
 echo "Session: $SESSION_ID; approval record: $APPROVAL_ID; operator CIDR: $OPERATOR_CIDR"
-echo "This command made read-only AWS identity/AZ queries; it did not create AWS resources."
+echo "This command made read-only AWS prerequisite queries and a private TCP/443 probe; it did not create AWS resources."

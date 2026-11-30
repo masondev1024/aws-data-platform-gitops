@@ -24,8 +24,7 @@ cluster_json="$(aws --profile "$AWS_PROFILE" --region "$AWS_REGION" eks describe
 read -r cluster_arn cluster_endpoint cluster_status project_tag session_tag approval_tag < <(python3 -c 'import json,sys; cluster=json.loads(sys.argv[1])["cluster"]; tags=cluster.get("tags", {}); print(cluster.get("arn", ""), cluster.get("endpoint", ""), cluster.get("status", ""), tags.get("Project", ""), tags.get("Session", ""), tags.get("Approval", ""))' "$cluster_json")
 [[ "$cluster_arn" == "arn:aws:eks:${AWS_REGION}:${EXPECTED_ACCOUNT_ID}:cluster/${CLUSTER_NAME}" && "$cluster_status" == "ACTIVE" ]] || { echo "BLOCKED: exact session EKS cluster is not ACTIVE." >&2; exit 2; }
 [[ "$project_tag" == "$PROJECT" && "$session_tag" == "$SESSION_ID" && "$approval_tag" == "$APPROVAL_ID" ]] || { echo "BLOCKED: EKS Project/Session/Approval tags mismatch." >&2; exit 2; }
-context_endpoint="$(kubectl --context "$KUBE_CONTEXT" config view --minify -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["clusters"][0]["cluster"]["server"])')"
-[[ "$context_endpoint" == "$cluster_endpoint" ]] || { echo "BLOCKED: KUBE_CONTEXT endpoint does not match the approved cluster." >&2; exit 2; }
+python3 platform/live-lab/scripts/check_private_kube.py "$KUBE_CONTEXT" <<< "$cluster_json"
 
 terraform_dir="platform/live-lab/terraform"
 vpc_id="$(terraform -chdir="$terraform_dir" output -raw vpc_id)"

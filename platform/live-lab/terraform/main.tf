@@ -10,12 +10,13 @@ provider "aws" {
 locals {
   name_prefix = "kyobo-${var.session_id}"
   public_subnet_cidrs = [
-    cidrsubnet(var.vpc_cidr, 4, 0),
-    cidrsubnet(var.vpc_cidr, 4, 1),
+    cidrsubnet(var.session_subnet_cidr, 4, 0),
+    cidrsubnet(var.session_subnet_cidr, 4, 1),
   ]
+  private_worker_subnet_cidrs = [for n in [4, 5] : cidrsubnet(var.session_subnet_cidr, 4, n)]
   private_db_subnet_cidrs = [
-    cidrsubnet(var.vpc_cidr, 4, 8),
-    cidrsubnet(var.vpc_cidr, 4, 9),
+    cidrsubnet(var.session_subnet_cidr, 4, 8),
+    cidrsubnet(var.session_subnet_cidr, 4, 9),
   ]
 
   tags = {
@@ -52,6 +53,26 @@ resource "terraform_data" "approval_gate" {
 
   lifecycle {
     precondition {
+      condition = (
+        data.aws_vpc.lab.owner_id == var.aws_account_id && !data.aws_vpc.lab.default &&
+        data.aws_vpc.lab.enable_dns_support && data.aws_vpc.lab.enable_dns_hostnames &&
+        data.aws_route_table.workers.owner_id == var.aws_account_id &&
+        data.aws_route_table.workers.vpc_id == var.lab_vpc_id &&
+        data.aws_nat_gateway.egress.vpc_id == var.lab_vpc_id &&
+        data.aws_nat_gateway.egress.state == "available" && data.aws_nat_gateway.egress.connectivity_type == "public" &&
+        anytrue([for r in data.aws_route_table.workers.routes : r.cidr_block == "0.0.0.0/0" && r.nat_gateway_id == var.nat_gateway_id])
+      )
+      error_message = "Use the approved non-default VPC with EKS DNS and an existing private route table pointing to the approved available public NAT in this VPC."
+    }
+    precondition {
+      condition = (
+        data.aws_kms_key.eks.arn == var.eks_secrets_key_arn &&
+        data.aws_kms_key.eks.key_manager == "CUSTOMER" && data.aws_kms_key.eks.key_state == "Enabled" &&
+        data.aws_kms_key.eks.key_spec == "SYMMETRIC_DEFAULT" && data.aws_kms_key.eks.key_usage == "ENCRYPT_DECRYPT"
+      )
+      error_message = "EKS needs an enabled same-account regional customer-managed symmetric encryption key."
+    }
+    precondition {
       condition     = var.apply_approval_phrase == "APPROVED_FOR_EPHEMERAL_APPLY"
       error_message = "Apply is blocked. Keep using backendless init/validate only until the leader records SS0, account, region, and cost approval."
     }
@@ -62,46 +83,69 @@ resource "terraform_data" "approval_gate" {
   }
 }
 
-resource "aws_vpc" "lab" {
-  cidr_block           = var.vpc_cidr
-  enable_dns_hostnames = true
-  enable_dns_support   = true
-
-  tags = {
-    Name = "${local.name_prefix}-vpc"
-  }
-
-  depends_on = [terraform_data.approval_gate]
+data "aws_vpc" "lab" {
+  id = var.lab_vpc_id
 }
 
-resource "aws_internet_gateway" "lab" {
-  vpc_id = aws_vpc.lab.id
-
-  tags = {
-    Name = "${local.name_prefix}-igw"
+data "aws_internet_gateway" "lab" {
+  filter {
+    name   = "attachment.vpc-id"
+    values = [var.lab_vpc_id]
   }
+}
+
+data "aws_route_table" "workers" {
+  route_table_id = var.worker_route_table_id
+}
+
+data "aws_nat_gateway" "egress" {
+  id = var.nat_gateway_id
+}
+
+data "aws_kms_key" "eks" {
+  key_id = var.eks_secrets_key_arn
 }
 
 resource "aws_subnet" "public" {
   count = 2
 
-  vpc_id            = aws_vpc.lab.id
-  cidr_block        = local.public_subnet_cidrs[count.index]
-  availability_zone = var.availability_zones[count.index]
-  #trivy:ignore:AVD-AWS-0164:exp:2026-10-31 Short-lived no-NAT lab tradeoff. No SSH path is created; EKS public API is /32-scoped and private endpoint is enabled for nodes.
-  map_public_ip_on_launch = true
+  vpc_id                  = data.aws_vpc.lab.id
+  cidr_block              = local.public_subnet_cidrs[count.index]
+  availability_zone       = var.availability_zones[count.index]
+  map_public_ip_on_launch = false
 
   tags = {
     Name                                         = "${local.name_prefix}-public-${count.index + 1}"
     "kubernetes.io/role/elb"                     = "1"
     "kubernetes.io/cluster/${local.name_prefix}" = "shared"
   }
+  depends_on = [terraform_data.approval_gate]
+}
+
+resource "aws_subnet" "workers" {
+  count = 2
+
+  vpc_id                  = data.aws_vpc.lab.id
+  cidr_block              = local.private_worker_subnet_cidrs[count.index]
+  availability_zone       = var.availability_zones[count.index]
+  map_public_ip_on_launch = false
+
+  tags = {
+    Name = "${local.name_prefix}-workers-${count.index + 1}"
+  }
+  depends_on = [terraform_data.approval_gate]
+}
+
+resource "aws_route_table_association" "workers" {
+  count          = length(aws_subnet.workers)
+  subnet_id      = aws_subnet.workers[count.index].id
+  route_table_id = data.aws_route_table.workers.id
 }
 
 resource "aws_subnet" "private_db" {
   count = 2
 
-  vpc_id                  = aws_vpc.lab.id
+  vpc_id                  = data.aws_vpc.lab.id
   cidr_block              = local.private_db_subnet_cidrs[count.index]
   availability_zone       = var.availability_zones[count.index]
   map_public_ip_on_launch = false
@@ -109,14 +153,16 @@ resource "aws_subnet" "private_db" {
   tags = {
     Name = "${local.name_prefix}-private-db-${count.index + 1}"
   }
+  depends_on = [terraform_data.approval_gate]
 }
 
 resource "aws_route_table" "private_db" {
-  vpc_id = aws_vpc.lab.id
+  vpc_id = data.aws_vpc.lab.id
 
   tags = {
     Name = "${local.name_prefix}-private-db-local-only"
   }
+  depends_on = [terraform_data.approval_gate]
 }
 
 resource "aws_route_table_association" "private_db" {
@@ -136,16 +182,17 @@ resource "aws_db_subnet_group" "mysql" {
 }
 
 resource "aws_route_table" "public" {
-  vpc_id = aws_vpc.lab.id
+  vpc_id = data.aws_vpc.lab.id
 
   route {
     cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.lab.id
+    gateway_id = data.aws_internet_gateway.lab.id
   }
 
   tags = {
     Name = "${local.name_prefix}-public"
   }
+  depends_on = [terraform_data.approval_gate]
 }
 
 resource "aws_route_table_association" "public" {
@@ -177,18 +224,41 @@ resource "aws_iam_role_policy_attachment" "eks_cluster" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"
 }
 
-#trivy:ignore:AVD-AWS-0039:exp:2026-10-31 EKS 1.36 uses default envelope encryption for Kubernetes secrets; customer-managed KMS adds region-dependent cost and remains gated.
-#trivy:ignore:AVD-AWS-0040:exp:2026-10-31 Public endpoint is restricted to operator_cidr /32 while private endpoint is enabled for node bootstrap.
+resource "aws_security_group" "private_operator_api" {
+  name        = "${local.name_prefix}-private-api"
+  description = "Private operator access to the EKS control plane"
+  vpc_id      = data.aws_vpc.lab.id
+  egress      = []
+
+  ingress {
+    description = "Session operator and watchdog"
+    protocol    = "tcp"
+    from_port   = 443
+    to_port     = 443
+    cidr_blocks = [var.private_operator_cidr]
+  }
+
+  tags       = { Name = "${local.name_prefix}-private-api" }
+  depends_on = [terraform_data.approval_gate]
+}
+
 resource "aws_eks_cluster" "lab" {
   name     = local.name_prefix
   role_arn = aws_iam_role.eks_cluster.arn
   version  = var.eks_kubernetes_version
 
   vpc_config {
-    subnet_ids              = aws_subnet.public[*].id
+    subnet_ids              = aws_subnet.workers[*].id
+    security_group_ids      = [aws_security_group.private_operator_api.id]
     endpoint_private_access = true
-    endpoint_public_access  = true
-    public_access_cidrs     = [var.operator_cidr]
+    endpoint_public_access  = false
+  }
+
+  encryption_config {
+    resources = ["secrets"]
+    provider {
+      key_arn = data.aws_kms_key.eks.arn
+    }
   }
 
   access_config {
@@ -200,7 +270,7 @@ resource "aws_eks_cluster" "lab" {
     support_type = "STANDARD"
   }
 
-  depends_on = [aws_iam_role_policy_attachment.eks_cluster]
+  depends_on = [aws_iam_role_policy_attachment.eks_cluster, aws_route_table_association.workers]
 
   tags = {
     Name = local.name_prefix
@@ -243,7 +313,7 @@ resource "aws_eks_node_group" "lab" {
   cluster_name    = aws_eks_cluster.lab.name
   node_group_name = "${local.name_prefix}-managed"
   node_role_arn   = aws_iam_role.eks_node.arn
-  subnet_ids      = aws_subnet.public[*].id
+  subnet_ids      = aws_subnet.workers[*].id
   instance_types  = [var.eks_node_instance_type]
   capacity_type   = "ON_DEMAND"
   disk_size       = 20
@@ -258,14 +328,14 @@ resource "aws_eks_node_group" "lab" {
     max_unavailable = 1
   }
 
-  # Keep public egress routing available until the managed node group is fully deleted.
+  # Keep private NAT egress routing available until the managed node group is fully deleted.
   # Nodes need outbound access for bootstrap/image pulls, and Terraform reverses this
   # dependency during destroy so route associations are not removed while nodes drain.
   depends_on = [
     aws_iam_role_policy_attachment.eks_worker_node,
     aws_iam_role_policy_attachment.eks_cni,
     aws_iam_role_policy_attachment.ecr_readonly,
-    aws_route_table_association.public,
+    aws_route_table_association.workers,
   ]
 
   tags = {
@@ -276,7 +346,7 @@ resource "aws_eks_node_group" "lab" {
 resource "aws_security_group" "db" {
   name        = "${local.name_prefix}-db"
   description = "Allow MySQL only from the default EKS managed-node security group path."
-  vpc_id      = aws_vpc.lab.id
+  vpc_id      = data.aws_vpc.lab.id
   egress      = []
 
   tags = {
@@ -298,7 +368,7 @@ resource "aws_vpc_security_group_ingress_rule" "db_mysql_from_eks_nodes" {
 resource "aws_security_group" "db_fenced" {
   name        = "${local.name_prefix}-db-fenced"
   description = "No-ingress security group used to fence the old writer before application writes resume."
-  vpc_id      = aws_vpc.lab.id
+  vpc_id      = data.aws_vpc.lab.id
   egress      = []
 
   tags = {
@@ -422,7 +492,7 @@ resource "aws_iam_policy" "aws_load_balancer_controller" {
     region       = var.aws_region
     account      = var.aws_account_id
     cluster_name = aws_eks_cluster.lab.name
-    vpc_arn      = aws_vpc.lab.arn
+    vpc_arn      = data.aws_vpc.lab.arn
   })
 
   depends_on = [terraform_data.approval_gate]

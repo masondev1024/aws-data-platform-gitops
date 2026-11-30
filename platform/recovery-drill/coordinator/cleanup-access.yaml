@@ -1,0 +1,132 @@
+# Additional statements for the single-session CodeBuild cleanup role in timer.yaml.
+# The coordinator combines these statements before deployment. No service role is
+# passed to DeleteStack. Provider actions below require CloudFormation forwarding.
+- Effect: Allow
+  Action: ssm:ListCommands
+  Resource: '*'
+  Condition: {StringEquals: {'aws:RequestedRegion': !Ref 'AWS::Region'}}
+- Effect: Allow
+  Action: s3:ListBucketVersions
+  Resource: !Sub 'arn:aws:s3:::${Bucket}'
+  Condition: {StringLike: {'s3:prefix': [!Sub 'runs/${SessionId}/application/*', !Sub 'runs/${SessionId}/managed-data/teardown.json']}}
+- Effect: Allow
+  Action: s3:PutObject
+  Resource: !Sub 'arn:aws:s3:::${Bucket}/runs/${SessionId}/managed-data/teardown.json'
+  Condition: {StringEquals: {'s3:if-none-match': '*'}}
+- Effect: Allow
+  Action: cloudformation:GetTemplate
+  Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/drill-bootstrap-${SessionId}/*'
+- Effect: Allow
+  Action: cloudformation:DeleteStack
+  Resource:
+    - !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/drill-bootstrap-${SessionId}/*'
+    - !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/drill-app-iam-${SessionId}/*'
+    - !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/drill-managed-data-${SessionId}/*'
+- Effect: Allow
+  Action: iam:DetachRolePolicy
+  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/*'
+  Condition:
+    StringEquals:
+      'aws:ResourceTag/Project': eks-kafka-recovery-drill
+      'aws:ResourceTag/Component': foundation
+      'aws:ResourceTag/Session': !Ref SessionId
+      'aws:ResourceTag/Approval': !Ref ApprovalId
+    ArnEquals:
+      'iam:PolicyARN':
+        - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/drill-${SessionId}-Control'
+        - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/drill-${SessionId}-Application'
+        - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/drill-${SessionId}-Identity'
+- Effect: Allow
+  Action: iam:GetPolicy
+  Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/drill-${SessionId}-*'
+- Effect: Allow
+  Action: [iam:DeletePolicy, iam:GetPolicyVersion, iam:ListPolicyVersions, iam:DeletePolicyVersion, iam:ListEntitiesForPolicy]
+  Resource:
+    - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/drill-${SessionId}-Control'
+    - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/drill-${SessionId}-Application'
+    - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/drill-${SessionId}-Identity'
+    - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/drill-${SessionId}-ControllerLimit'
+    - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/drill-${SessionId}-MetricsLimit'
+  Condition: {'ForAnyValue:StringEquals': {'aws:CalledVia': cloudformation.amazonaws.com}}
+- Effect: Allow
+  Action: [ssm:DeleteDocument, ssm:DescribeDocument, ssm:GetDocument, ssm:ListDocumentVersions, ssm:ListTagsForResource]
+  Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:document/drill-bootstrap-${SessionId}'
+  Condition: {'ForAnyValue:StringEquals': {'aws:CalledVia': cloudformation.amazonaws.com}}
+- Effect: Allow
+  Action: [emr-serverless:GetApplication, emr-serverless:ListJobRuns, emr-serverless:StopApplication, emr-serverless:CancelJobRun]
+  Resource:
+    - !Sub 'arn:aws:emr-serverless:${AWS::Region}:${AWS::AccountId}:/applications/*'
+    - !Sub 'arn:aws:emr-serverless:${AWS::Region}:${AWS::AccountId}:/applications/*/jobruns/*'
+  Condition:
+    StringEquals:
+      'aws:ResourceTag/Project': eks-kafka-recovery-drill
+      'aws:ResourceTag/Session': !Ref SessionId
+      'aws:ResourceTag/Approval': !Ref ApprovalId
+      'aws:ResourceTag/Component': managed-data
+- Effect: Allow
+  Action: [athena:ListQueryExecutions, athena:GetQueryExecution, athena:StopQueryExecution]
+  Resource: !Sub 'arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/rd-${SessionId}'
+- Effect: Allow
+  Action: lambda:InvokeFunction
+  Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:drill-managed-data-${SessionId}-sweep'
+- Effect: Allow
+  Action: emr-serverless:DeleteApplication
+  Resource: !Sub 'arn:aws:emr-serverless:${AWS::Region}:${AWS::AccountId}:/applications/*'
+  Condition:
+    'ForAnyValue:StringEquals': {'aws:CalledVia': cloudformation.amazonaws.com}
+    StringEquals: {'aws:ResourceTag/Project': eks-kafka-recovery-drill, 'aws:ResourceTag/Session': !Ref SessionId, 'aws:ResourceTag/Approval': !Ref ApprovalId, 'aws:ResourceTag/Component': managed-data}
+# These services authorize the following actions against disjoint ARN families.
+- Effect: Allow
+  Action:
+    - athena:DeleteWorkGroup
+    - athena:GetWorkGroup
+    - athena:UntagResource
+    - kafka:DeleteCluster
+    - kafka:DescribeCluster
+    - kafka:DescribeClusterV2
+    - kafka-cluster:Connect
+    - kafka-cluster:DescribeTopic
+    - kafka-cluster:DescribeTopicDynamicConfiguration
+    - kafka-cluster:DeleteTopic
+    - glue:GetDatabase
+    - glue:DeleteDatabase
+    - lambda:GetFunction
+    - lambda:GetFunctionConfiguration
+    - lambda:DeleteFunction
+    - s3:DeleteBucket
+    - s3:ListBucket
+    - s3:GetBucketPolicy
+    - s3:DeleteBucketPolicy
+  Resource:
+    - !Sub 'arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/rd-${SessionId}'
+    - !Sub 'arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:cluster/rd-${SessionId}/*'
+    - !Sub 'arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:topic/rd-${SessionId}/*/raffle.${SessionId}.*.baseline'
+    - !Sub 'arn:aws:kafka:${AWS::Region}:${AWS::AccountId}:topic/rd-${SessionId}/*/raffle.${SessionId}.*.candidate'
+    - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+    - !Sub
+      - 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/rd_${S}_baseline'
+      - S: !Join ['_', !Split ['-', !Ref SessionId]]
+    - !Sub
+      - 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/rd_${S}_candidate'
+      - S: !Join ['_', !Split ['-', !Ref SessionId]]
+    - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:drill-managed-data-${SessionId}-sweep'
+    - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:drill-managed-data-${SessionId}-query'
+    - !Sub 'arn:aws:s3:::rd-${AWS::AccountId}-${SessionId}-${AWS::Region}'
+    - !Sub
+      - 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/rd_${S}_baseline/*'
+      - S: !Join ['_', !Split ['-', !Ref SessionId]]
+    - !Sub
+      - 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/rd_${S}_candidate/*'
+      - S: !Join ['_', !Split ['-', !Ref SessionId]]
+    - !Sub
+      - 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:userDefinedFunction/rd_${S}_baseline/*'
+      - S: !Join ['_', !Split ['-', !Ref SessionId]]
+    - !Sub
+      - 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:userDefinedFunction/rd_${S}_candidate/*'
+      - S: !Join ['_', !Split ['-', !Ref SessionId]]
+  Condition: {'ForAnyValue:StringEquals': {'aws:CalledVia': cloudformation.amazonaws.com}}
+- Effect: Allow
+  Action: cloudformation:DescribeStackEvents
+  Resource:
+    - !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/drill-bootstrap-${SessionId}/*'
+    - !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/drill-managed-data-${SessionId}/*'
