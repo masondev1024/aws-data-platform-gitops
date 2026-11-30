@@ -9,7 +9,7 @@ from uuid import UUID
 
 from common import EVENT, SIZE, TOTAL, canonical, digest, pair, prefix, save, write_matching
 from source import oracle_rows
-from timing import availability, confirm_data, DIFFERENCES, mark_fault, source_and_range, timeline
+from timing import availability, confirm_data, DIFFERENCES, gate, mark_fault, source_and_range, timeline
 from traffic import endpoint
 
 IDENT = dict(session_id="local-run", run_id="id01", arm="candidate", topic="raffle.local-run.id01.candidate")
@@ -121,6 +121,19 @@ class EvidenceTests(unittest.TestCase):
         (self.folder / "relay.json").write_text(json.dumps(self.relay))
         with self.assertRaises(ValueError):
             self.mark()
+
+    def test_analysis_gate_matches_installed_api_version(self):
+        uid = str(UUID(int=32, version=4))
+        path = self.folder / "analysis.json"
+        doc = {"kind": "AnalysisRun", "apiVersion": "argoproj.io/v1alpha1",
+               "metadata": {"uid": uid, "namespace": "test", "name": "canary"},
+               "status": {"phase": "Successful"}}
+        path.write_text(json.dumps(doc))
+        self.assertEqual(gate(path, uid)["status"], "Successful")
+        doc["apiVersion"] = "argoproj.io/v2"
+        path.write_text(json.dumps(doc))
+        with self.assertRaises(ValueError):
+            gate(path, uid)
 
     def test_unobserved_gate_and_api_are_not_data_recovery(self):
         self.assertEqual(self.mark()["transport_duplicates"], 100)
