@@ -1,0 +1,150 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Cloud-side absolute cleanup deadline for a single approved recovery campaign.
+Parameters:
+  SessionId: {Type: String, AllowedPattern: '[a-z][a-z0-9-]{5,27}'}
+  ApprovalId: {Type: String, AllowedPattern: 'SS0-[0-9]{8}-[A-Za-z0-9._-]{3,40}'}
+  StartEpoch: {Type: String, AllowedPattern: '[0-9]{10}'}
+  Bucket: {Type: String}
+  BundleVersion: {Type: String, MinLength: 1}
+  ScheduleExpression: {Type: String, AllowedPattern: 'at\([0-9T:-]+\)'}
+  ExpectedAccount: {Type: String, AllowedPattern: '[0-9]{12}'}
+Rules:
+  Target:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', ap-northeast-2]
+        AssertDescription: Seoul only.
+      - Assert: !Equals [!Ref ExpectedAccount, !Ref 'AWS::AccountId']
+        AssertDescription: Dedicated approved account only.
+Resources:
+  Log:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/codebuild/drill-cleanup-${SessionId}', RetentionInDays: 7}
+  CleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref ExpectedAccount}
+              ArnEquals: {'aws:SourceArn': !Sub 'arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/drill-cleanup-${SessionId}'}
+      Policies:
+        - PolicyName: SessionControl
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['logs:CreateLogStream','logs:PutLogEvents']
+                Resource: !GetAtt Log.Arn
+              - Effect: Allow
+                Action: ['s3:GetBucketLocation','s3:GetBucketAcl','s3:GetBucketVersioning','s3:ListBucket']
+                Resource: !Sub 'arn:aws:s3:::${Bucket}'
+              - Effect: Allow
+                Action: ['s3:GetObject','s3:GetObjectVersion']
+                Resource: [!Sub 'arn:aws:s3:::${Bucket}/control/*', !Sub 'arn:aws:s3:::${Bucket}/runs/${SessionId}/*']
+              - Effect: Allow
+                Action: ['dynamodb:GetItem','dynamodb:UpdateItem']
+                Resource: !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/drill-control-${SessionId}'
+              - Effect: Allow
+                Action: ['cloudformation:DescribeStacks','cloudformation:ListStackResources','cloudformation:DescribeStackResource']
+                Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/*${SessionId}/*'
+              - Effect: Allow
+                Action: 'ssm:SendCommand'
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:document/${CleanupDocument}'
+              - Effect: Allow
+                Action: 'ssm:SendCommand'
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals:
+                    'ssm:resourceTag/Session': !Ref SessionId
+                    'ssm:resourceTag/Approval': !Ref ApprovalId
+                    'ssm:resourceTag/Component': foundation
+              - Effect: Allow
+                Action: ['ssm:GetCommandInvocation']
+                Resource: '*'
+              - Effect: Allow
+                Action: ['ec2:DescribeNetworkInterfaces','ec2:DescribeNatGateways','ec2:DescribeSubnets','ec2:DescribeSecurityGroups','ec2:DescribeInstances','ec2:DescribeRouteTables','ec2:DescribeInternetGateways','ec2:DescribeVolumes','ec2:DescribeAddresses','ec2:DescribeVpcs','ec2:DescribeLaunchTemplates','kms:ListGrants','kms:DescribeKey','iam:ListRolePolicies','iam:ListAttachedRolePolicies','iam:GetRole']
+                Resource: '*'
+              - Effect: Allow
+                Action: 'cloudformation:DeleteStack'
+                Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/drill-foundation-${SessionId}/*'
+              - Effect: Allow
+                Action: ['ec2:DeleteVpc','ec2:TerminateInstances','ec2:DeleteNatGateway','ec2:DisassociateAddress','ec2:ReleaseAddress','ec2:DeleteLaunchTemplate','ec2:DeleteRoute','ec2:DisassociateRouteTable','ec2:DeleteRouteTable','ec2:DeleteSubnet','ec2:DetachInternetGateway','ec2:DeleteInternetGateway','ec2:DeleteSecurityGroup','ec2:RevokeSecurityGroupIngress','ec2:RevokeSecurityGroupEgress','ec2:DeleteTags','ec2:Describe*','kms:ScheduleKeyDeletion','kms:DescribeKey','kms:GetKeyPolicy','kms:ListResourceTags','kms:ListAliases','kms:GetKeyRotationStatus','kms:UntagResource','iam:RemoveRoleFromInstanceProfile','iam:DeleteInstanceProfile','iam:DeleteRolePolicy','iam:DeleteRole','iam:GetRolePolicy','iam:GetRole','iam:GetInstanceProfile','iam:ListInstanceProfilesForRole','iam:ListRolePolicies','iam:ListAttachedRolePolicies']
+                Resource: '*'
+                Condition:
+                  'ForAnyValue:StringEquals': {'aws:CalledVia': cloudformation.amazonaws.com}
+  CleanupDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      Name: !Sub 'drill-cleanup-${SessionId}'
+      Content:
+        schemaVersion: '2.2'
+        description: Run the private, session-pinned teardown installed before application provisioning.
+        mainSteps:
+          - action: 'aws:runShellScript'
+            name: ScopedTeardown
+            inputs:
+              timeoutSeconds: '6900'
+              runCommand:
+                - !Sub '/opt/recovery-drill/cleanup --session ${SessionId} --approval ${ApprovalId} --start ${StartEpoch}'
+  CleanupProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub 'drill-cleanup-${SessionId}'
+      ServiceRole: !GetAtt CleanupRole.Arn
+      TimeoutInMinutes: 120
+      QueuedTimeoutInMinutes: 5
+      ConcurrentBuildLimit: 1
+      Artifacts: {Type: NO_ARTIFACTS}
+      Source: {Type: S3, Location: !Sub '${Bucket}/control/cleanup.zip', BuildSpec: buildspec.yml}
+      SourceVersion: !Ref BundleVersion
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: false
+        EnvironmentVariables:
+          - {Name: DRILL_ACCOUNT, Value: !Ref ExpectedAccount}
+          - {Name: DRILL_SESSION, Value: !Ref SessionId}
+          - {Name: DRILL_APPROVAL, Value: !Ref ApprovalId}
+          - {Name: DRILL_START, Value: !Ref StartEpoch}
+          - {Name: DRILL_BUCKET, Value: !Ref Bucket}
+      LogsConfig:
+        CloudWatchLogs: {Status: ENABLED, GroupName: !Ref Log}
+  TimerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref ExpectedAccount}
+              ArnEquals: {'aws:SourceArn': !Sub 'arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default'}
+      Policies:
+        - PolicyName: StartOnlyThisJob
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{Effect: Allow, Action: 'codebuild:StartBuild', Resource: !GetAtt CleanupProject.Arn}]
+  Deadline:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub 'drill-cleanup-${SessionId}'
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      ScheduleExpression: !Ref ScheduleExpression
+      ScheduleExpressionTimezone: UTC
+      State: ENABLED
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:codebuild:startBuild
+        RoleArn: !GetAtt TimerRole.Arn
+        Input: !Sub '{"ProjectName":"drill-cleanup-${SessionId}"}'
+        RetryPolicy: {MaximumEventAgeInSeconds: 600, MaximumRetryAttempts: 3}
+Outputs:
+  Project: {Value: !GetAtt CleanupProject.Arn}
+  CleanupDocument: {Value: !Ref CleanupDocument}

@@ -102,10 +102,15 @@ python3 platform/live-lab/scripts/validate_session_plan.py "$plan_json" \
   --region "$region" \
   --session "$session_id" \
   --approval "$approval_id" \
+  --tfvars "$tfvars_path" \
   --budget "$budget" \
   --hours "$hours" \
   --reserve 1.00 \
   --requests "$requests"
+
+# Recheck the private path on this host and the absolute time window after planning.
+python3 platform/live-lab/scripts/private_network.py "$tfvars_path" --profile "$AWS_PROFILE"
+python3 platform/live-lab/scripts/check_apply_watchdog.py "$tfvars_path"
 
 [[ -n "$plan_digest" && "$(shasum -a 256 "$plan_file" | awk '{print $1}')" == "$plan_digest" ]] || {
   echo "BLOCKED: saved Terraform plan changed after validation." >&2

@@ -5,6 +5,7 @@ import subprocess
 import stat
 import os
 import json
+import time
 
 import yaml
 
@@ -30,7 +31,7 @@ def test_terraform_is_isolated_backendless_and_provider_pinned():
 
 
 def test_terraform_requires_explicit_approval_identity_cost_and_recovery_inputs():
-    variables = read("platform/live-lab/terraform/variables.tf")
+    variables = read("platform/live-lab/terraform/variables.tf") + read("platform/live-lab/terraform/legacy_limits.tf")
     required_without_defaults = [
         "aws_region",
         "aws_account_id",
@@ -54,11 +55,12 @@ def test_terraform_requires_explicit_approval_identity_cost_and_recovery_inputs(
     assert 'support_type = "STANDARD"' in main
     assert 'default     = "1.36"' in variables
     assert "default     = 5.50" in variables
-    assert "default     = 3" in variables
+    hours_block = variables.split('variable "max_session_hours" {', 1)[1].split("\n}", 1)[0]
+    assert "default     = 2.5" in hours_block
     assert "var.cost_budget_usd <= 5.50" in variables
     assert "var.max_session_hours <= 3" in variables
     assert "endpoint_private_access = true" in main
-    assert "endpoint_public_access  = true" in main
+    assert "endpoint_public_access  = false" in main
     assert 'can(regex("/32$", var.operator_cidr))' in variables
     assert 'var.operator_cidr != "0.0.0.0/0"' in variables
 
@@ -69,7 +71,7 @@ def test_root_aws_resources_depend_on_approval_gate_and_alb_controller_bootstrap
     policy = read("platform/live-lab/terraform/policies/aws-load-balancer-controller-policy.json")
 
     for resource_name in [
-        "aws_vpc\" \"lab",
+        "aws_subnet\" \"workers",
         "aws_iam_role\" \"eks_cluster",
         "aws_iam_role\" \"eks_node",
         "aws_ecr_repository\" \"app",
@@ -92,7 +94,7 @@ def test_root_aws_resources_depend_on_approval_gate_and_alb_controller_bootstrap
     assert "elasticloadbalancing:DescribeListenerCertificates" in policy
 
 
-def test_managed_node_group_keeps_public_egress_until_node_deletion_completes():
+def test_managed_node_group_keeps_private_egress_until_node_deletion_completes():
     main = read("platform/live-lab/terraform/main.tf")
     node_group = re.search(
         r'resource "aws_eks_node_group" "lab" \{(?P<body>.*?)\n\}',
@@ -101,7 +103,7 @@ def test_managed_node_group_keeps_public_egress_until_node_deletion_completes():
     )
 
     assert node_group is not None
-    assert "aws_route_table_association.public" in node_group.group("body")
+    assert "aws_route_table_association.workers" in node_group.group("body")
 
 
 def test_alb_controller_create_time_tag_permission_is_scoped_and_conditioned():
@@ -254,15 +256,15 @@ def test_replica_lag_gate_uses_fail_closed_validator_for_negative_sentinels():
     assert "scripts/validate_rds_replica_lag.py" in drill
 
 
-def test_trivy_exceptions_are_scoped_to_short_lived_lab_risks():
+def test_live_lab_uses_customer_key_and_private_subnets_without_suppressions():
     main = read("platform/live-lab/terraform/main.tf")
-
-    assert "#trivy:ignore:AVD-AWS-0039:exp:2026-10-31" in main
-    assert "#trivy:ignore:AVD-AWS-0040:exp:2026-10-31" in main
-    assert "#trivy:ignore:AVD-AWS-0164:exp:2026-10-31" in main
-    assert "customer-managed KMS adds region-dependent cost and remains gated" in main
-    assert "operator_cidr /32" in main
-    assert "No SSH path is created" in main
+    assert "#trivy:ignore:" not in main
+    assert 'resources = ["secrets"]' in main and "key_arn = data.aws_kms_key.eks.arn" in main
+    for group in ("public", "workers", "private_db"):
+        subnet = main.split(f'resource "aws_subnet" "{group}"')[1].split("\n}", 1)[0]
+        assert "map_public_ip_on_launch = false" in subnet
+    assert 'resource "aws_vpc" ' not in main
+    assert 'resource "aws_internet_gateway" ' not in main
 
 
 def test_terraform_builds_private_multiaz_rds_and_async_replica_without_nat():
@@ -272,7 +274,7 @@ def test_terraform_builds_private_multiaz_rds_and_async_replica_without_nat():
     )
 
     forbidden_tokens = [
-        "aws_nat_gateway",
+        'resource "aws_nat_gateway"',
         "aws_wafv2_web_acl_association",
         "force_destroy",
         "deletion_protection.enabled=true",
@@ -298,7 +300,7 @@ def test_terraform_builds_private_multiaz_rds_and_async_replica_without_nat():
 
 
 def test_waf_defaults_to_count_and_uses_scoped_custom_header_drill():
-    variables = read("platform/live-lab/terraform/variables.tf")
+    variables = read("platform/live-lab/terraform/variables.tf") + read("platform/live-lab/terraform/legacy_limits.tf")
     main = read("platform/live-lab/terraform/main.tf")
 
     waf_mode = re.search(r'variable "waf_enforcement_mode" \{(?P<body>.*?)\n\}', variables, re.DOTALL)
@@ -315,7 +317,7 @@ def test_public_readme_and_runtime_artifacts_document_operational_boundaries():
     readme = read("README.md")
     acceptance = read("platform/live-lab/acceptance.yaml")
     source_hash = read("platform/live-lab/scripts/source_hash.sh")
-    variables = read("platform/live-lab/terraform/variables.tf")
+    variables = read("platform/live-lab/terraform/variables.tf") + read("platform/live-lab/terraform/legacy_limits.tf")
     terraform = read("platform/live-lab/terraform/main.tf")
     estimator = read("platform/live-lab/scripts/estimate_session_cost.py")
 
@@ -341,7 +343,7 @@ def test_public_readme_and_runtime_artifacts_document_operational_boundaries():
     assert 'resource "aws_db_instance" "mysql_reader"' in terraform
     assert "replicate_source_db" in terraform
     assert "AWS Load Balancer Controller" in terraform
-    assert "aws_nat_gateway" not in terraform
+    assert 'resource "aws_nat_gateway"' not in terraform
     assert "aws_bastion_host" not in terraform
     assert "수만 동시 사용자" not in readme
     assert "lane E" not in readme
@@ -350,7 +352,7 @@ def test_public_readme_and_runtime_artifacts_document_operational_boundaries():
 
 
 def test_node_default_can_schedule_documented_eks_request_floor():
-    variables = read("platform/live-lab/terraform/variables.tf")
+    variables = read("platform/live-lab/terraform/variables.tf") + read("platform/live-lab/terraform/legacy_limits.tf")
     example = read("platform/live-lab/terraform/example.auto.tfvars.example")
     configuration = variables + example
 
@@ -366,7 +368,7 @@ def test_node_default_can_schedule_documented_eks_request_floor():
 def test_cost_estimator_stays_under_approved_ceiling_and_fails_closed():
     script = LIVE_LAB / "scripts/estimate_session_cost.py"
     result = subprocess.run(
-        ["python3", str(script), "--hours", "3", "--requests", "200000", "--budget", "5.50", "--reserve", "1.00"],
+        ["python3", str(script), "--hours", "2.5", "--requests", "200000", "--budget", "5.50", "--reserve", "1.00"],
         check=False,
         capture_output=True,
         text=True,
@@ -374,12 +376,12 @@ def test_cost_estimator_stays_under_approved_ceiling_and_fails_closed():
     assert result.returncode == 0, result.stderr
     estimate = json.loads(result.stdout)
     assert estimate["region"] == "ap-northeast-2"
-    assert estimate["base_estimate_usd"] == 4.1554
-    assert estimate["planning_total_usd"] == 5.1554
+    assert estimate["base_estimate_usd"] == 4.2616
+    assert estimate["planning_total_usd"] == 5.2616
     assert estimate["within_budget"] is True
 
     over_budget = subprocess.run(
-        ["python3", str(script), "--hours", "3", "--requests", "200000", "--budget", "4.5", "--reserve", "1.00"],
+        ["python3", str(script), "--hours", "3", "--requests", "200000", "--budget", "5.50", "--reserve", "1.00"],
         check=False,
         capture_output=True,
         text=True,
@@ -764,21 +766,21 @@ def test_lifecycle_state_gate_accepts_only_exact_session_tags(tmp_path):
             "values": {
                 "root_module": {
                     "resources": [{
-                        "address": "aws_vpc.lab",
+                        "address": "aws_eks_cluster.lab",
                         "mode": "managed",
-                        "type": "aws_vpc",
+                        "type": "aws_eks_cluster",
                         "values": {"tags_all": {
                             "Project": "kyobo-platform-live-lab",
-                            "Session": "live-260923-a1b2c3",
-                            "Approval": "SS0-20260923-codex-live-lab",
+                            "Session": "live-example-a1b2c3",
+                            "Approval": "SS0-20000101-example-lab",
                         }},
                     }, {
                         "address": "terraform_data.approval_gate",
                         "mode": "managed",
                         "type": "terraform_data",
                         "values": {"input": {
-                            "session_id": "live-260923-a1b2c3",
-                            "approval_id": "SS0-20260923-codex-live-lab",
+                            "session_id": "live-example-a1b2c3",
+                            "approval_id": "SS0-20000101-example-lab",
                         }},
                     }],
                 },
@@ -788,7 +790,7 @@ def test_lifecycle_state_gate_accepts_only_exact_session_tags(tmp_path):
     )
     command = [
         "python3", str(LIVE_LAB / "scripts/live_lab_lifecycle.py"), "validate-state",
-        str(state_file), "--session", "live-260923-a1b2c3", "--approval", "SS0-20260923-codex-live-lab",
+        str(state_file), "--session", "live-example-a1b2c3", "--approval", "SS0-20000101-example-lab",
     ]
     good = subprocess.run(command, check=False, capture_output=True, text=True)
     assert good.returncode == 0, good.stderr
@@ -824,8 +826,8 @@ def test_teardown_confirmation_guard_runs_before_any_aws_command(tmp_path):
         "AWS_PROFILE": "fake",
         "AWS_REGION": "ap-northeast-2",
         "EXPECTED_ACCOUNT_ID": "123456789012",
-        "SESSION_ID": "live-260923-a1b2c3",
-        "APPROVAL_ID": "SS0-20260923-codex-live-lab",
+        "SESSION_ID": "live-example-a1b2c3",
+        "APPROVAL_ID": "SS0-20000101-example-lab",
         "KUBE_CONTEXT": "unused",
         "LIVE_LAB_TFVARS": "platform/live-lab/evidence/session.auto.tfvars.json",
     }
@@ -929,9 +931,17 @@ def test_live_lab_provisioning_apply_is_bound_to_the_validated_saved_plan():
 
 
 def test_live_lab_apply_wrapper_never_applies_a_rejected_plan(tmp_path):
-    evidence_dir = LIVE_LAB / "evidence"
-    evidence_existed = evidence_dir.exists()
-    evidence_dir.mkdir(parents=True, exist_ok=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    lab = repo / "platform/live-lab"
+    scripts = lab / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("apply_session_plan.sh", "validate_session_plan.py", "private_network.py", "estimate_session_cost.py"):
+        shutil.copy2(LIVE_LAB / "scripts" / name, scripts / name)
+    (lab / "terraform").mkdir()
+    evidence_dir = lab / "evidence"
+    evidence_dir.mkdir()
     session_id = f"live-apply-{os.getpid()}"
     approval_id = "SS0-20261004-test-apply-wrapper"
     plan_id = f"test-{os.getpid()}"
@@ -981,7 +991,8 @@ def test_live_lab_apply_wrapper_never_applies_a_rejected_plan(tmp_path):
         "session_id": session_id,
         "approval_id": approval_id,
         "cost_budget_usd": 5.5,
-        "max_session_hours": 3,
+        "max_session_hours": 2.5,
+        "session_started_epoch": int(time.time()),
     }), encoding="utf-8")
     tfvars_path.chmod(0o600)
     env = os.environ.copy()
@@ -994,26 +1005,19 @@ def test_live_lab_apply_wrapper_never_applies_a_rejected_plan(tmp_path):
         "MOCK_STAT_CALLS": str(stat_calls_path),
         "PATH": f"{bin_dir}:{env['PATH']}",
     })
-    try:
-        result = subprocess.run(
-            ["bash", str(LIVE_LAB / "scripts/apply_session_plan.sh")],
-            cwd=REPO_ROOT, env=env, check=False, capture_output=True, text=True,
-        )
-        assert result.returncode == 2
-        assert "Terraform plan is errored" in result.stderr
-        stat_calls = [json.loads(line) for line in stat_calls_path.read_text(encoding="utf-8").splitlines()]
-        assert stat_calls[0][:2] == ["-c", "%a"]
-        calls = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()]
-        assert [call[1] for call in calls] == ["workspace", "plan", "show"]
-        assert not plan_file.is_symlink()
-        assert stat.S_IMODE(plan_file.stat().st_mode) == 0o600
-        assert stat.S_IMODE(plan_json.stat().st_mode) == 0o600
-    finally:
-        tfvars_path.unlink(missing_ok=True)
-        plan_file.unlink(missing_ok=True)
-        plan_json.unlink(missing_ok=True)
-        if not evidence_existed:
-            evidence_dir.rmdir()
+    result = subprocess.run(
+        ["bash", str(scripts / "apply_session_plan.sh")],
+        cwd=repo, env=env, check=False, capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert "Terraform plan is errored" in result.stderr
+    stat_calls = [json.loads(line) for line in stat_calls_path.read_text(encoding="utf-8").splitlines()]
+    assert stat_calls[0][:2] == ["-c", "%a"]
+    calls = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()]
+    assert [call[1] for call in calls] == ["workspace", "plan", "show"]
+    assert not plan_file.is_symlink()
+    assert stat.S_IMODE(plan_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(plan_json.stat().st_mode) == 0o600
 
 
 def test_argo_rollouts_large_crds_use_server_side_apply():
@@ -1040,8 +1044,8 @@ def test_failed_session_migration_can_retry_only_after_job_is_inactive_and_owned
 
 
 def test_plan_validator_rejects_cost_shape_drift_before_apply(tmp_path):
-    session = "live-260923-a1b2c3"
-    approval = "SS0-20260923-codex-live-lab"
+    session = "live-example-a1b2c3"
+    approval = "SS0-20000101-example-lab"
     tags = {"Project": "kyobo-platform-live-lab", "Session": session, "Approval": approval}
     resources = [
         {"address": "aws_eks_cluster.lab", "mode": "managed", "type": "aws_eks_cluster", "values": {"tags_all": tags}},
@@ -1065,13 +1069,36 @@ def test_plan_validator_rejects_cost_shape_drift_before_apply(tmp_path):
         "session_id": session,
         "approval_id": approval,
         "cost_budget_usd": 5.5,
-        "max_session_hours": 3,
+        "max_session_hours": 2.5,
         "apply_approval_phrase": "APPROVED_FOR_EPHEMERAL_APPLY",
         "eks_node_instance_type": "m7i.xlarge",
         "eks_node_min_size": 2,
         "eks_node_desired_size": 2,
         "eks_node_max_size": 2,
     }
+    variables.update(lab_vpc_id="vpc-session", worker_route_table_id="rtb-workers", nat_gateway_id="nat-owner",
+                     operator_cidr="203.0.113.4/32", private_operator_cidr="10.1.0.2/32", management_probe_ip="10.1.0.3",
+                     session_subnet_cidr="10.1.16.0/20", availability_zones=["ap-northeast-2a", "ap-northeast-2c"],
+                     eks_secrets_key_arn="arn:aws:kms:ap-northeast-2:123456789012:key/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                     session_started_epoch=1780000000)
+    tfvars = tmp_path / "tfvars.json"
+    tfvars.write_text(json.dumps(variables))
+    def add(address, **values):
+        resources.append({"address": address, "type": address.split(".")[0], "mode": "managed", "values": values})
+    resources[0]["values"].update(vpc_config=[{"endpoint_public_access": False, "endpoint_private_access": True}],
+        encryption_config=[{"resources": ["secrets"], "provider": [{"key_arn": variables["eks_secrets_key_arn"]}]}])
+    add("aws_security_group.private_operator_api", vpc_id="vpc-session",
+        ingress=[{"protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_blocks": ["10.1.0.2/32"]}])
+    add("aws_route_table.private_db", vpc_id="vpc-session")
+    for group, slot in (("public", 0), ("workers", 4), ("private_db", 8)):
+        for n, az in enumerate(variables["availability_zones"]):
+            props = dict(vpc_id="vpc-session", cidr_block=f"10.1.{16+slot+n}.0/24", availability_zone=az,
+                         map_public_ip_on_launch=False)
+            if group == "public" and n == 0:
+                resources[7]["values"].update(props)
+                continue
+            add(f"aws_subnet.{group}[{n}]", **props)
+            add(f"aws_route_table_association.{group}[{n}]", route_table_id="rtb-workers" if group == "workers" else None)
     plan = {
         "format_version": "1.2",
         "errored": False,
@@ -1085,6 +1112,16 @@ def test_plan_validator_rejects_cost_shape_drift_before_apply(tmp_path):
             "expressions": {"replicate_source_db": {"references": ["aws_db_instance.mysql_primary.arn"]}},
         }]}},
     }
+    configs = plan["configuration"]["root_module"]["resources"]
+    def ref(name):
+        return {"references": [name]}
+    configs.extend([{"address": "aws_eks_node_group.lab", "expressions": {"subnet_ids": ref("aws_subnet.workers")}},
+                    {"address": "aws_eks_cluster.lab", "expressions": {"vpc_config": [{
+                        "subnet_ids": ref("aws_subnet.workers"), "security_group_ids": ref("aws_security_group.private_operator_api.id")} ]}}])
+    for group in ("workers", "public", "private_db"):
+        rt = "data.aws_route_table.workers.id" if group == "workers" else f"aws_route_table.{group}.id"
+        configs.append({"address": f"aws_route_table_association.{group}", "expressions": {
+            "subnet_id": ref(f"aws_subnet.{group}"), "route_table_id": ref(rt)}})
     plan_values = {item["address"]: item["values"] for item in resources}
     for address in (
         "aws_route_table.public",
@@ -1102,12 +1139,12 @@ def test_plan_validator_rejects_cost_shape_drift_before_apply(tmp_path):
     plan_file = tmp_path / "plan.json"
     plan_file.write_text(json.dumps(plan), encoding="utf-8")
     command = [
-        "python3", str(LIVE_LAB / "scripts/validate_session_plan.py"), str(plan_file),
+        "python3", str(LIVE_LAB / "scripts/validate_session_plan.py"), str(plan_file), "--tfvars", str(tfvars),
         "--account", "123456789012", "--region", "ap-northeast-2", "--session", session, "--approval", approval,
     ]
     valid = subprocess.run(command, check=False, capture_output=True, text=True)
     assert valid.returncode == 0, valid.stderr
-    assert "Validated 11 AWS plan resources" in valid.stdout
+    assert f"Validated {len(resources)} AWS plan resources" in valid.stdout
 
     resumed_plan = json.loads(json.dumps(plan))
     existing_eks = resumed_plan["planned_values"]["root_module"]["resources"][0]["values"]
@@ -1164,7 +1201,7 @@ def test_plan_validator_rejects_cost_shape_drift_before_apply(tmp_path):
     plan["variables"]["max_session_hours"]["value"] = 6
     plan_file.write_text(json.dumps(plan), encoding="utf-8")
     assert subprocess.run(command, capture_output=True).returncode == 2
-    plan["variables"]["max_session_hours"]["value"] = 3
+    plan["variables"]["max_session_hours"]["value"] = 2.5
 
     plan["planned_values"]["root_module"]["resources"][1]["values"]["scaling_config"][0]["max_size"] = 3
     plan_file.write_text(json.dumps(plan), encoding="utf-8")

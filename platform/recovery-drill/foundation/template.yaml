@@ -1,0 +1,576 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Session-owned private Seoul recovery drill foundation. Render with guard.py prepare.
+Parameters:
+  SessionId:
+    Type: String
+    AllowedPattern: '[a-z][a-z0-9-]{5,27}'
+  ApprovalId:
+    Type: String
+    AllowedPattern: 'SS0-[0-9]{8}-[A-Za-z0-9._-]{3,40}'
+  ExpectedAccountId:
+    Type: String
+    AllowedPattern: '[0-9]{12}'
+  AvailabilityZoneA:
+    Type: AWS::EC2::AvailabilityZone::Name
+  AvailabilityZoneB:
+    Type: AWS::EC2::AvailabilityZone::Name
+  AvailabilityZoneC:
+    Type: AWS::EC2::AvailabilityZone::Name
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: Exact Amazon-owned standard AL2023 x86_64 AMI resolved and checked by guard.py.
+Rules:
+  Target:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', ap-northeast-2]
+        AssertDescription: The recovery drill runs in Seoul.
+      - Assert: !Equals [!Ref ExpectedAccountId, !Ref 'AWS::AccountId']
+        AssertDescription: The approved account must be the caller account.
+      - Assert: !Not [!Equals [!Ref AvailabilityZoneA, !Ref AvailabilityZoneB]]
+        AssertDescription: Workload AZs must differ.
+      - Assert: !Not [!Equals [!Ref AvailabilityZoneA, !Ref AvailabilityZoneC]]
+        AssertDescription: Third broker AZ must differ from A.
+      - Assert: !Not [!Equals [!Ref AvailabilityZoneB, !Ref AvailabilityZoneC]]
+        AssertDescription: Third broker AZ must differ from B.
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.84.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZoneA
+      CidrBlock: 10.84.0.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+        - {Key: kubernetes.io/role/elb, Value: '1'}
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZoneB
+      CidrBlock: 10.84.1.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+        - {Key: kubernetes.io/role/elb, Value: '1'}
+  WorkloadSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZoneA
+      CidrBlock: 10.84.16.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  WorkloadSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZoneB
+      CidrBlock: 10.84.17.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  DbSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZoneA
+      CidrBlock: 10.84.32.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  DbSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZoneB
+      CidrBlock: 10.84.33.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  MskSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Ref AvailabilityZoneC
+      CidrBlock: 10.84.18.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  WorkerRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  WorkerRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  IsolatedRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnetAAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+  PublicSubnetBAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+  WorkloadSubnetAAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref WorkloadSubnetA
+      RouteTableId: !Ref WorkerRouteTableA
+  WorkloadSubnetBAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref WorkloadSubnetB
+      RouteTableId: !Ref WorkerRouteTableB
+  DbSubnetAAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DbSubnetA
+      RouteTableId: !Ref IsolatedRouteTable
+  DbSubnetBAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DbSubnetB
+      RouteTableId: !Ref IsolatedRouteTable
+  MskSubnetCAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref MskSubnetC
+      RouteTableId: !Ref IsolatedRouteTable
+  NatAddressA:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  NatGatewayA:
+    Type: AWS::EC2::NatGateway
+    DependsOn: [PublicSubnetAAssociation, PublicDefaultRoute]
+    Properties:
+      AllocationId: !GetAtt NatAddressA.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      ConnectivityType: public
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  WorkerDefaultRouteA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref WorkerRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayA
+  NatAddressB:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  NatGatewayB:
+    Type: AWS::EC2::NatGateway
+    DependsOn: [PublicSubnetBAssociation, PublicDefaultRoute]
+    Properties:
+      AllocationId: !GetAtt NatAddressB.AllocationId
+      SubnetId: !Ref PublicSubnetB
+      ConnectivityType: public
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  WorkerDefaultRouteB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref WorkerRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayB
+  FoundationKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: !Sub 'Recovery drill ${SessionId} encryption'
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyUsage: ENCRYPT_DECRYPT
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DelegateToAccountIAM
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: kms:*
+            Resource: '*'
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  RunnerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SSM-managed private runner
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: AWS APIs and HTTPS}
+        - {IpProtocol: tcp, FromPort: 3306, ToPort: 3306, CidrIp: 10.84.0.0/16, Description: Private MySQL}
+        - {IpProtocol: tcp, FromPort: 9098, ToPort: 9098, CidrIp: 10.84.0.0/16, Description: Private MSK IAM TLS}
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  ProbeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private TCP 443 path verification from the single runner
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 10.84.16.10/32, Description: Exact private runner}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: CloudFormation readiness signals}
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  RunnerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AgentChannels
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+            # The operator may inspect this foundation from its runner. Application
+            # or data-plane access is granted separately by each owning workload.
+        - PolicyName: InspectFoundation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:ListStackResources]
+                Resource: !Ref AWS::StackId
+              - Effect: Allow
+                Action: [kms:DescribeKey, kms:ListGrants]
+                Resource: !GetAtt FoundationKey.Arn
+              - Effect: Allow
+                Action: [ec2:DescribeInstances, ec2:DescribeNatGateways, ec2:DescribeNetworkInterfaces, ec2:DescribeSecurityGroups, ec2:DescribeSubnets, ssm:DescribeInstanceInformation]
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Effect: Allow
+                Action: [iam:ListRolePolicies, iam:ListAttachedRolePolicies]
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/Project: eks-kafka-recovery-drill
+                    aws:ResourceTag/Component: foundation
+                    aws:ResourceTag/Session: !Ref SessionId
+                    aws:ResourceTag/Approval: !Ref ApprovalId
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  RunnerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref RunnerRole]
+  HostLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: t3.micro
+        CreditSpecification: {CpuCredits: standard}
+        MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {Encrypted: true, VolumeType: gp3, VolumeSize: 8, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: volume
+            Tags:
+              - {Key: Project, Value: eks-kafka-recovery-drill}
+              - {Key: Session, Value: !Ref SessionId}
+              - {Key: Approval, Value: !Ref ApprovalId}
+              - {Key: Component, Value: foundation}
+          - ResourceType: network-interface
+            Tags:
+              - {Key: Project, Value: eks-kafka-recovery-drill}
+              - {Key: Session, Value: !Ref SessionId}
+              - {Key: Approval, Value: !Ref ApprovalId}
+              - {Key: Component, Value: foundation}
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - {Key: Project, Value: eks-kafka-recovery-drill}
+            - {Key: Session, Value: !Ref SessionId}
+            - {Key: Approval, Value: !Ref ApprovalId}
+            - {Key: Component, Value: foundation}
+  ProbeInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: [WorkloadSubnetBAssociation, WorkerDefaultRouteB]
+    CreationPolicy:
+      ResourceSignal: {Count: 1, Timeout: PT15M}
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref HostLaunchTemplate
+        Version: !GetAtt HostLaunchTemplate.LatestVersionNumber
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: false
+          DeleteOnTermination: true
+          GroupSet: [!Ref ProbeSecurityGroup]
+          PrivateIpAddress: 10.84.17.10
+          SubnetId: !Ref WorkloadSubnetB
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -eu
+          test -x /opt/aws/bin/cfn-signal || dnf -y install aws-cfn-bootstrap
+          trap '/opt/aws/bin/cfn-signal --exit-code "$?" --stack "${AWS::StackId}" --resource ProbeInstance --region "${AWS::Region}"' EXIT
+          cat > /etc/systemd/system/drill-probe.socket <<'UNIT'
+          [Unit]
+          Description=Private recovery drill TCP/443 probe
+          After=network-online.target
+          Wants=network-online.target
+          [Socket]
+          ListenStream=10.84.17.10:443
+          Accept=yes
+          [Install]
+          WantedBy=sockets.target
+          UNIT
+          cat > /etc/systemd/system/drill-probe@.service <<'UNIT'
+          [Service]
+          ExecStart=/usr/bin/true
+          StandardInput=socket
+          DynamicUser=yes
+          NoNewPrivileges=yes
+          UNIT
+          systemctl daemon-reload
+          systemctl enable --now drill-probe.socket
+          systemctl is-active --quiet drill-probe.socket
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+  RunnerInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: [ProbeInstance, WorkloadSubnetAAssociation, WorkerDefaultRouteA]
+    CreationPolicy:
+      ResourceSignal: {Count: 1, Timeout: PT15M}
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref HostLaunchTemplate
+        Version: !GetAtt HostLaunchTemplate.LatestVersionNumber
+      IamInstanceProfile: !Ref RunnerProfile
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: false
+          DeleteOnTermination: true
+          GroupSet: [!Ref RunnerSecurityGroup]
+          PrivateIpAddress: 10.84.16.10
+          SubnetId: !Ref WorkloadSubnetA
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          test -x /opt/aws/bin/cfn-signal || dnf -y install aws-cfn-bootstrap
+          trap '/opt/aws/bin/cfn-signal --exit-code "$?" --stack "${AWS::StackId}" --resource RunnerInstance --region "${AWS::Region}"' EXIT
+          install -d -m 0755 /opt/recovery-drill/foundation
+          printf %s '__PACKAGED_GUARD_GZIP_BASE64__' | base64 -d | gzip -dc > /opt/recovery-drill/foundation/guard.py
+          printf %s '__PACKAGED_TEMPLATE_GZIP_BASE64__' | base64 -d | gzip -dc > /opt/recovery-drill/foundation/template.yaml
+          chmod 0755 /opt/recovery-drill/foundation/guard.py
+          python3 /opt/recovery-drill/foundation/guard.py --help >/dev/null
+          aws --version
+          systemctl enable --now amazon-ssm-agent
+          systemctl is-active --quiet amazon-ssm-agent
+          python3 - <<'PY'
+          import socket
+          with socket.create_connection(('10.84.17.10', 443), timeout=5, source_address=('10.84.16.10', 0)):
+              pass
+          PY
+      Tags:
+        - {Key: Project, Value: eks-kafka-recovery-drill}
+        - {Key: Session, Value: !Ref SessionId}
+        - {Key: Approval, Value: !Ref ApprovalId}
+        - {Key: Component, Value: foundation}
+Outputs:
+  SessionId:
+    Value: !Ref SessionId
+  ApprovalId:
+    Value: !Ref ApprovalId
+  ExpectedAccountId:
+    Value: !Ref ExpectedAccountId
+  AvailabilityZoneA:
+    Value: !Ref AvailabilityZoneA
+  AvailabilityZoneB:
+    Value: !Ref AvailabilityZoneB
+  AvailabilityZoneC:
+    Value: !Ref AvailabilityZoneC
+  ImageId:
+    Value: !Ref ImageId
+  FoundationStackId:
+    Value: !Ref 'AWS::StackId'
+  VpcId:
+    Value: !Ref Vpc
+  PublicSubnetAId:
+    Value: !Ref PublicSubnetA
+  PublicSubnetBId:
+    Value: !Ref PublicSubnetB
+  WorkloadSubnetAId:
+    Value: !Ref WorkloadSubnetA
+  WorkloadSubnetBId:
+    Value: !Ref WorkloadSubnetB
+  DbSubnetAId:
+    Value: !Ref DbSubnetA
+  DbSubnetBId:
+    Value: !Ref DbSubnetB
+  MskSubnetCId:
+    Value: !Ref MskSubnetC
+  WorkerRouteTableAId:
+    Value: !Ref WorkerRouteTableA
+  WorkerRouteTableBId:
+    Value: !Ref WorkerRouteTableB
+  InternetGatewayId:
+    Value: !Ref InternetGateway
+  NatGatewayAId:
+    Value: !Ref NatGatewayA
+  NatGatewayBId:
+    Value: !Ref NatGatewayB
+  RunnerSecurityGroupId:
+    Value: !GetAtt RunnerSecurityGroup.GroupId
+  ProbeSecurityGroupId:
+    Value: !GetAtt ProbeSecurityGroup.GroupId
+  RunnerInstanceId:
+    Value: !Ref RunnerInstance
+  ProbeInstanceId:
+    Value: !Ref ProbeInstance
+  RunnerPrivateCidr:
+    Value: !Sub '${RunnerInstance.PrivateIp}/32'
+  ProbePrivateIp:
+    Value: !GetAtt ProbeInstance.PrivateIp
+  KmsKeyArn:
+    Value: !GetAtt FoundationKey.Arn
+  RunnerRoleArn:
+    Value: !GetAtt RunnerRole.Arn
+  RunnerRoleName:
+    Value: !Ref RunnerRole
+  NatPublicCidrA:
+    Value: !Sub '${NatAddressA}/32'
+  NatPublicCidrB:
+    Value: !Sub '${NatAddressB}/32'
+  VpcCidr:
+    Value: !GetAtt Vpc.CidrBlock

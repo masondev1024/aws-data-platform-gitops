@@ -44,7 +44,13 @@ TEMPLATES = {
           owner: group:__OWNER__
     """,
     "Dockerfile": """
-        FROM python:3.13-slim-trixie@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285 AS builder
+        FROM python:3.13-slim-trixie@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285 AS build-base
+
+        FROM build-base AS security-updates
+        COPY prepare-distroless-updates.sh /build/
+        RUN sh /build/prepare-distroless-updates.sh
+
+        FROM build-base AS builder
 
         ENV PYTHONDONTWRITEBYTECODE=1 \\
             PYTHONUNBUFFERED=1 \\
@@ -55,7 +61,7 @@ TEMPLATES = {
         COPY app/requirements.txt ./requirements.txt
         RUN python -m pip install --no-cache-dir --target=/opt/python --requirement requirements.txt
 
-        FROM gcr.io/distroless/python3-debian13:nonroot@sha256:f3d5ddc6c64a019fe520e7f005f2880be21e6afc461b10a3c15ef2e4edc71e33
+        FROM gcr.io/distroless/python3-debian13:nonroot@sha256:e36c26ad81ef8c9da7605d717a22160193ab66cfbc55bd5977f429f01f6ead99
 
         ENV PYTHONDONTWRITEBYTECODE=1 \\
             PYTHONUNBUFFERED=1 \\
@@ -63,6 +69,7 @@ TEMPLATES = {
 
         WORKDIR /opt/service
 
+        COPY --from=security-updates /distroless-updates/ /
         COPY --from=builder /opt/python /opt/python
         COPY app ./app
         USER 65532:65532
@@ -356,8 +363,10 @@ def scaffold_service(*, name: str, owner: str, port: int, output_dir: Path, forc
         raise FileExistsError(f"refusing to overwrite non-empty directory: {output_dir}")
 
     values = {"SERVICE_NAME": name, "OWNER": owner, "PORT": str(port)}
+    patch_script = Path(__file__).resolve().parents[1] / "app" / "prepare-distroless-updates.sh"
+    templates = {**TEMPLATES, "prepare-distroless-updates.sh": patch_script.read_text(encoding="utf-8")}
     written: list[Path] = []
-    for relative_path, template in TEMPLATES.items():
+    for relative_path, template in templates.items():
         destination = output_dir / relative_path
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_text(_render(template, values), encoding="utf-8")

@@ -19,7 +19,10 @@ def test_scaffold_generates_a_testable_rollout_golden_path(tmp_path):
         output_dir=output_dir,
     )
 
-    assert len(written) == 14
+    assert len(written) == 15
+    assert (output_dir / "prepare-distroless-updates.sh").read_bytes() == (
+        Path(__file__).resolve().parents[2] / "app/prepare-distroless-updates.sh"
+    ).read_bytes()
     assert (output_dir / "catalog-info.yaml").read_text().find("team-d2c-platform") >= 0
     rollout = (output_dir / "k8s/base/rollout.yaml").read_text()
     assert "kind: Rollout" in rollout

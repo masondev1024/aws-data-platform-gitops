@@ -1,0 +1,42 @@
+[
+  {
+    "name": "spark-sql-kafka-0-10_2.12-3.5.8.jar",
+    "url": "https://repo.maven.apache.org/maven2/org/apache/spark/spark-sql-kafka-0-10_2.12/3.5.8/spark-sql-kafka-0-10_2.12-3.5.8.jar",
+    "sha256": "d2b7068eabce2a1267103625e58efae32f7ee384db1cbc22424532ad2ed95fb4"
+  },
+  {
+    "name": "spark-token-provider-kafka-0-10_2.12-3.5.8.jar",
+    "url": "https://repo.maven.apache.org/maven2/org/apache/spark/spark-token-provider-kafka-0-10_2.12/3.5.8/spark-token-provider-kafka-0-10_2.12-3.5.8.jar",
+    "sha256": "85f44359b60943d262f37d1327ebb7931fe47e0392286fe3023299e25b84b0d8"
+  },
+  {
+    "name": "kafka-clients-3.9.2.jar",
+    "url": "https://repo.maven.apache.org/maven2/org/apache/kafka/kafka-clients/3.9.2/kafka-clients-3.9.2.jar",
+    "sha256": "014b4ef36884478a932641818b080c36a8f8e2e92dc771e800c9d2694f4f83d8"
+  },
+  {
+    "name": "commons-pool2-2.11.1.jar",
+    "url": "https://repo.maven.apache.org/maven2/org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar",
+    "sha256": "ea0505ee7515e58b1ac0e686e4d1a5d9f7d808e251a61bc371aa0595b9963f83"
+  },
+  {
+    "name": "zstd-jni-1.5.6-4.jar",
+    "url": "https://repo.maven.apache.org/maven2/com/github/luben/zstd-jni/1.5.6-4/zstd-jni-1.5.6-4.jar",
+    "sha256": "793ca8734aa15687e7e64564eab8b6ae9ee2720eae27aa663074682144b1c386"
+  },
+  {
+    "name": "lz4-java-1.10.1.jar",
+    "url": "https://repo.maven.apache.org/maven2/at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar",
+    "sha256": "a58a84c4271e50df4c96ed916ccb7e48a869f8ed9cdcda1ad5d3d4c33b0214a3"
+  },
+  {
+    "name": "snappy-java-1.1.10.5.jar",
+    "url": "https://repo.maven.apache.org/maven2/org/xerial/snappy/snappy-java/1.1.10.5/snappy-java-1.1.10.5.jar",
+    "sha256": "0f3f1857ed33116583f480b4df5c0218836c47bfbc9c6221c0d73f356decf37b"
+  },
+  {
+    "name": "aws-msk-iam-auth-2.3.9-all.jar",
+    "url": "https://github.com/aws/aws-msk-iam-auth/releases/download/v2.3.9/aws-msk-iam-auth-2.3.9-all.jar",
+    "sha256": "922064f312ddc8a5f3dbe65fcef3d02ddbd588a02e3a6f0fca4b5a4dbec1ba43"
+  }
+]
