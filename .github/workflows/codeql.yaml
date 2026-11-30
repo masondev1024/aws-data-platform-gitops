@@ -6,12 +6,14 @@ on:
     paths:
       - "app/**"
       - "scripts/**"
+      - "platform/recovery-drill/**"
       - ".github/workflows/codeql.yaml"
   push:
     branches: [dev, main]
     paths:
       - "app/**"
       - "scripts/**"
+      - "platform/recovery-drill/**"
       - ".github/workflows/codeql.yaml"
   schedule:
     - cron: "43 3 * * 1"
